@@ -61,6 +61,7 @@ public:
         int n_threads = 1;
         bool no_loco = false;
         int grm_alg = 1;
+        double loco_grm_cache_mib = 0.0; // Zero preserves the default in-memory split.
         EigenVce::NullSolver lmm_null_solver = EigenVce::NullSolver::Brent;
         int reml_maxit = 100;
         double reml_tol = 1e-6;

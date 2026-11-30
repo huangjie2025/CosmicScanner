@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "models/lanczos_eigensolver.h"
 #include "models/single_step_model.h"
 #include "models/cross_genomic_operator.h"
@@ -11,6 +12,7 @@
 #include <cmath>
 #include <unordered_set>
 #include <set>
+#include <map>
 #include <algorithm>
 #include <numeric>
 #include <random>
@@ -69,6 +71,7 @@ SingleStepModel::Options SingleStepModel::Options::fromConfig(const GwasConfig& 
     opts.min_maf = cfg.min_maf;
     opts.min_hwe = cfg.min_hwe;
     opts.grm_alg = cfg.grm_alg;
+    opts.loco_grm_cache_mib = cfg.loco_grm_cache_mib;
     opts.n_threads = 1;
 #ifdef _OPENMP
     opts.n_threads = omp_get_max_threads();
@@ -136,7 +139,31 @@ void SingleStepModel::prepare(const std::vector<std::string>& fids,
                               BgenReader& bgen_reader,
                               PgenReader& pgen_reader,
                               VcfReader& vcf_reader,
-                              bool is_bgen, bool is_pgen, bool is_vcf) {
+                              bool is_bgen, bool is_pgen, bool is_vcf,
+                               std::shared_ptr<const DosageSource> dosage_source) {
+    if (dosage_source && (!(options_.blend_g > 0.0 && options_.blend_g <= 1.0) ||
+        options_.ssgwas_hinv_mode != "dense" || !std::isfinite(options_.reml_vg) ||
+        !std::isfinite(options_.reml_ve)))
+        throw std::runtime_error("Native dosage requires positive identity blending, dense H inverse and finite fixed variances");
+    dosage_source_ = std::move(dosage_source);
+    if (dosage_source_) {
+        if (options_.method != Method::Backsolve || !options_.no_loco ||
+            options_.ssgwas_solver != "ldlt" || options_.ssgwas_pvalue_method != "off" ||
+            !options_.ssgwas_vce.empty() || options_.ssgwas_grm_mode == "streamed" ||
+            options_.make_agh || options_.ssgwas_blend_a22 ||
+            options_.min_hwe != 0.0 || options_.min_maf != 0.01 ||
+            !options_.extract_file.empty() || !options_.exclude_file.empty() ||
+            !(options_.reml_vg > 0.0) || !(options_.reml_ve > 0.0) ||
+            is_bgen || is_pgen || is_vcf ||
+            fids.size() != static_cast<std::size_t>(n_samples) ||
+            iids.size() != static_cast<std::size_t>(n_samples))
+            throw std::runtime_error("Unsupported native dosage model/options or sample dimensions; A22 preblend effect inverse not qualified");
+        const auto& meta = dosage_source_->metadata();
+        if (meta.sample_ids.size() != static_cast<std::size_t>(n_samples))
+            throw std::runtime_error("Dosage sample metadata dimension mismatch");
+        for (const auto& id : meta.variant_ids)
+            dosage_bim_.push_back({"0", id, 0.0, 0, "", ""});
+    }
     fids_ = fids;
     iids_ = iids;
     n_samples_ = n_samples;
@@ -443,20 +470,19 @@ void SingleStepModel::scanGwas() {
     grm_opts.thread_num = options_.n_threads;
 
     Eigen::MatrixXd G_sub;
-    GrmBuilder::SplitGrmResult split;
+    detail::BudgetedSplitGrm split;
     double S_global = 1.0;
     bool has_split = false;
 
     if (use_loco) {
-        GrmBuilder split_builder(grm_opts);
         if (is_bgen_) {
             bgen_reader_->reset();
-            split = split_builder.computeSplit(*bgen_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *bgen_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         } else if (is_pgen_) {
             pgen_reader_->reset();
-            split = split_builder.computeSplit(*pgen_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *pgen_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         } else {
-            split = split_builder.computeSplit(*plink_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *plink_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         }
         S_global = (options_.grm_alg == 0) ? (double)split.global_snp_count : split.global_sum_2pq;
         G_sub = DataFilter::subsetSquare(split.global, keep_);
@@ -540,7 +566,7 @@ void SingleStepModel::scanGwas() {
             double S_loco = S_global - S_chr;
 
             if (S_chr > 0.0 && S_loco > 1e-6) {
-                Eigen::MatrixXd G_chr_sub = DataFilter::subsetSquare(split.per_chrom_raw[ci], keep_);
+                Eigen::MatrixXd G_chr_sub = DataFilter::subsetSquare(split.chromosomeRaw(ci), keep_);
                 Eigen::MatrixXd G_loco(n_sub, n_sub);
 #pragma omp parallel for collapse(2)
                 for (int i = 0; i < n_sub; ++i) {
@@ -706,6 +732,14 @@ void SingleStepModel::runBacksolve() {
                          "inconsistent and is not recommended for calibrated inference. "
                          "Use --ssgwas-apy-exact-estimator core-v2 in its validated scope.\n";
         }
+    }
+    const bool has_covariates = !options_.covar_file.empty() || !options_.qcovar_file.empty();
+    if (has_covariates && !options_.ssgwas_vce.empty())
+        throw std::runtime_error("Method 2 covariates require fixed --reml-vg and --reml-ve; covariate VCE is not yet validated");
+    if (has_covariates && (options_.ssgwas_pvalue_method == "apy-approx" ||
+        (options_.ssgwas_pvalue_method == "apy-exact" &&
+         options_.ssgwas_apy_exact_estimator != "core-v2"))) {
+        throw std::runtime_error("Method 2 covariates are unsupported with apy-approx or APY legacy-hybrid-v1");
     }
     const bool is_apy = options_.ssgwas_pvalue_method == "apy-exact" ||
                         options_.ssgwas_pvalue_method == "apy-approx";
@@ -1111,10 +1145,17 @@ void SingleStepModel::runBacksolve() {
     t0 = now_t();
     if (options_.ssgwas_pvalue_method == "exact") {
         computeSnpPvaluesExact();
+        if (n_pec_failure_ > 0)
+            throw std::runtime_error("Exact Method 2 SNP variance failed for " +
+                                     std::to_string(n_pec_failure_) + " marker(s)");
         writePvalueFile();
+        writeExactPevFile();
         t_pev_out_ = secs(t0) - (t_pev_inverse_ + t_pev_vhat_ + t_pev_scan_);
     } else if (options_.ssgwas_pvalue_method == "apy-exact") {
         computeSnpPvaluesApyExact();
+        if (options_.ssgwas_apy_exact_estimator == "core-v2" && n_pec_failure_ > 0)
+            throw std::runtime_error("APY-exact core-v2 SNP variance failed for " +
+                                     std::to_string(n_pec_failure_) + " marker(s)");
         writePvalueFile();
         t_pev_out_ = secs(t0) - (t_pev_inverse_ + t_pev_vhat_ + t_pev_scan_);
     } else if (options_.ssgwas_pvalue_method == "apy-approx") {
@@ -1133,6 +1174,7 @@ void SingleStepModel::runBacksolve() {
     }
 
     t0 = now_t();
+    writeFixedEffectsFile();
     writeEbvFile();
     writeSnpFile();
     t_snp_ = secs(t0);
@@ -1149,41 +1191,136 @@ void SingleStepModel::runBacksolve() {
 // whether or not it is genotyped; a genotyped animal without phenotype is still
 // in the MME through the random-effect equations (Hinv rows).
 // ---------------------------------------------------------------------------
+namespace {
+
+bool method2Missing(const std::string& token) {
+    return token == "-9" || token == "." || token == "NA" || token == "NaN" ||
+           token == "nan" || token == "NAN";
+}
+
+double method2Number(const std::string& token, const std::string& context) {
+    size_t used = 0;
+    try {
+        const double value = std::stod(token, &used);
+        if (used == token.size()) return value;
+    } catch (const std::invalid_argument&) {
+    } catch (const std::out_of_range&) {
+    }
+    throw std::runtime_error(context + ": invalid numeric value '" + token + "'");
+}
+
+std::vector<std::string> method2Fields(const std::string& line) {
+    std::istringstream stream(line);
+    std::vector<std::string> fields;
+    for (std::string field; stream >> field;) fields.push_back(field);
+    return fields;
+}
+
+bool method2Header(const std::vector<std::string>& row) {
+    return row.size() >= 2 && (row[0] == "FID" || row[0] == "fid") &&
+                             (row[1] == "IID" || row[1] == "iid");
+}
+
+using Method2Key = std::pair<std::string, std::string>;
+
+std::vector<std::string> bindMethod2Covariates(
+    const std::string& path, bool categorical, const std::vector<Method2Key>& keys,
+    std::vector<GenRecord>& records) {
+    if (path.empty()) return {};
+    std::ifstream input(path);
+    if (!input) throw std::runtime_error("Cannot open Method 2 covariate file: " + path);
+    std::map<Method2Key, std::vector<std::string>> values;
+    std::vector<std::string> names;
+    size_t width = 0, line_number = 0;
+    for (std::string line; std::getline(input, line);) {
+        ++line_number;
+        auto row = method2Fields(line);
+        if (row.empty()) continue;
+        const std::string context = path + ":" + std::to_string(line_number);
+        if (row.size() < 3) throw std::runtime_error(context + ": expected FID IID and covariates");
+        if (!width) {
+            width = row.size();
+            if (method2Header(row)) {
+                names.assign(row.begin() + 2, row.end());
+                continue;
+            }
+            for (size_t c = 2; c < width; ++c)
+                names.push_back(std::string(categorical ? "factor" : "cov") + std::to_string(c - 1));
+        }
+        if (row.size() != width)
+            throw std::runtime_error(context + ": inconsistent covariate column count");
+        if (!values.emplace(Method2Key{row[0], row[1]},
+                            std::vector<std::string>(row.begin() + 2, row.end())).second)
+            throw std::runtime_error(context + ": duplicate covariate FID/IID " + row[0] + "/" + row[1]);
+    }
+    if (values.empty()) throw std::runtime_error(path + ": no covariate records");
+
+    for (size_t i = 0; i < records.size(); ++i) {
+        const auto& key = keys[i];
+        const std::string context = path + " FID/IID " + key.first + "/" + key.second;
+        auto row = values.find(key);
+        if (row == values.end()) throw std::runtime_error(context + ": missing covariate row");
+        for (size_t c = 0; c < names.size(); ++c) {
+            const auto& token = row->second[c];
+            if (method2Missing(token))
+                throw std::runtime_error(context + ": missing covariate " + names[c]);
+            if (categorical) {
+                records[i].cats.push_back(token);
+            } else {
+                const double value = method2Number(token, context + " " + names[c]);
+                if (!std::isfinite(value) || value == -9.0)
+                    throw std::runtime_error(context + ": missing or non-finite covariate " + names[c]);
+                records[i].nums.push_back(value);
+            }
+        }
+    }
+    return names;
+}
+
+}  // namespace
+
 void SingleStepModel::loadBacksolvePhenotypes() {
     pheno_ped_rows_.clear();
     pheno_y_.clear();
-    PhenoReader pr;
-    pr.load(options_.pheno_file, options_.mpheno);
-    const auto pheno_records = pr.loadAllRecords(options_.pheno_file, options_.mpheno);
+    pheno_keys_.clear();
+    std::ifstream input(options_.pheno_file);
+    if (!input) throw std::runtime_error("Cannot open phenotype file: " + options_.pheno_file);
     const auto& ped_id_to_idx = pedigree_.idToIndex();
     std::unordered_set<int> seen_rows;
-    int unmatched = 0, dup = 0;
-    for (const auto& r : pheno_records) {
-        auto it = ped_id_to_idx.find(r.fid + ":" + r.iid);
-        if (it == ped_id_to_idx.end()) it = ped_id_to_idx.find(r.iid);
+    int unmatched = 0, missing = 0;
+    bool first_record = true;
+    for (std::string line; std::getline(input, line);) {
+        const auto row = method2Fields(line);
+        if (row.empty()) continue;
+        const bool header = first_record && method2Header(row);
+        first_record = false;
+        if (header) continue;
+        const size_t column = static_cast<size_t>(options_.mpheno) + 1;
+        if (row.size() <= column)
+            throw std::runtime_error("Method 2 phenotype row lacks the selected trait: " + line);
+        const std::string key = row[0] + ":" + row[1];
+        auto it = ped_id_to_idx.find(key);
+        if (it == ped_id_to_idx.end()) it = ped_id_to_idx.find(row[1]);
         if (it == ped_id_to_idx.end()) {
             ++unmatched;
             continue;
         }
-        if (!seen_rows.insert(it->second).second) {
-            ++dup;
+        const auto& token = row[column];
+        const double value = method2Missing(token) ? NAN : method2Number(token, "Phenotype " + key);
+        if (!std::isfinite(value) || value == -9.0) {
+            ++missing;
             continue;
         }
+        if (!seen_rows.insert(it->second).second)
+            throw std::runtime_error("Duplicate Method 2 phenotype for pedigree animal: " + key);
         pheno_ped_rows_.push_back(it->second);
-        pheno_y_.push_back(r.value);
+        pheno_y_.push_back(value);
+        pheno_keys_.emplace_back(row[0], row[1]);
     }
-    if (unmatched > 0) {
-        std::cout << "NOTE: " << unmatched
-                  << " phenotype record(s) had no pedigree ID and were ignored.\n";
-    }
-    if (dup > 0) {
-        std::cout << "NOTE: " << dup
-                  << " duplicate phenotype record(s) per animal ignored (first kept).\n";
-    }
-    if (pheno_ped_rows_.empty()) {
-        throw std::runtime_error(
-            "No phenotype records matched the pedigree (check FID/IID spelling and --mpheno).");
-    }
+    std::cout << "Method 2 phenotype rows excluded: unmatched=" << unmatched
+              << " missing/non-finite=" << missing << "\n";
+    if (pheno_ped_rows_.empty())
+        throw std::runtime_error("No finite phenotype records matched the pedigree");
     std::cout << "Phenotyped animals (by pedigree ID): " << pheno_ped_rows_.size() << "\n";
 }
 
@@ -1572,12 +1709,18 @@ void SingleStepModel::buildBacksolveGrm() {
     grm_opts.exclude_set = loadSnpIdSet(options_.exclude_file);
     grm_opts.thread_num = options_.n_threads;
     GrmBuilder grm_builder(grm_opts);
-    grm_builder.compute(*plink_reader_);
+    Eigen::MatrixXd dosage_grm;
+    if (dosage_source_) {
+        dosage_statistics_ = computeDosageStatistics(*dosage_source_);
+        dosage_grm = computeDosageGrm(*dosage_source_, dosage_statistics_);
+    } else {
+        grm_builder.compute(*plink_reader_);
+    }
     DataFilter::KeepInfo geno_keep;
     geno_keep.keep_indices = geno_full_idx_;
     geno_keep.n_keep = (size_t)n_genotyped_;
-    G_bs_ = DataFilter::subsetSquare(grm_builder.getGrm(), geno_keep);
-    S_2pq_ = grm_builder.getSum2pq();
+    G_bs_ = DataFilter::subsetSquare(dosage_source_ ? dosage_grm : grm_builder.getGrm(), geno_keep);
+    S_2pq_ = dosage_source_ ? dosage_statistics_.sum2pq : grm_builder.getSum2pq();
     if (G_bs_.rows() != n_genotyped_) {
         throw std::runtime_error("Back-solving GRM dimension does not match genotyped sample count");
     }
@@ -1683,11 +1826,6 @@ void SingleStepModel::solveGeneticEvaluation() {
     n_ped_ = pedigree_.nPedigree();
     const auto& ped_records = pedigree_.records();
 
-    // Fixed design: intercept only (y = mu + a + e) in Phase 6 v1.
-    FixedDesignG fd;
-    fd.p = 1;
-    fd.names = {"mu"};
-
     // Records: one per phenotype observation; aid = 1-based pedigree row index.
     const int n_rec = (int)pheno_ped_rows_.size();
     std::vector<GenRecord> recs;
@@ -1700,8 +1838,50 @@ void SingleStepModel::solveGeneticEvaluation() {
         g.idstr = ped_records[pheno_ped_rows_[k]].id;
         recs.push_back(g);
         y_rec(k) = pheno_y_[k];
-        fd.rows.push_back({{0, 1.0}});
     }
+    const auto cats = bindMethod2Covariates(options_.covar_file, true, pheno_keys_, recs);
+    const auto nums = bindMethod2Covariates(options_.qcovar_file, false, pheno_keys_, recs);
+    std::set<std::string> names{"mu"};
+    for (const auto& columns : {cats, nums}) {
+        for (const auto& name : columns)
+            if (!names.insert(name).second)
+                throw std::runtime_error("Duplicate/reserved Method 2 fixed-effect name: " + name);
+    }
+    const FixedDesignG fd = buildFixedDesignGeneric(recs, false, cats, nums);
+    if (std::set<std::string>(fd.names.begin(), fd.names.end()).size() != fd.names.size())
+        throw std::runtime_error("Method 2 fixed-effect column names collide after encoding");
+    if (n_rec <= fd.p)
+        throw std::runtime_error("Method 2 requires more fitted observations than fixed-effect columns");
+    if (fd.p > 1) {
+        Eigen::MatrixXd design = Eigen::MatrixXd::Zero(n_rec, fd.p);
+        for (int r = 0; r < n_rec; ++r)
+            for (const auto& entry : fd.rows[r]) design(r, entry.first) = entry.second;
+        for (int c = 0; c < fd.p; ++c) {
+            const double scale = design.col(c).stableNorm();
+            if (scale > 0.0) design.col(c) /= scale;
+        }
+        const Eigen::Index rank = design.colPivHouseholderQr().rank();
+        if (rank != fd.p) {
+            std::ostringstream message;
+            message << "Method 2 fixed design is rank deficient (" << rank << "/" << fd.p << "):";
+            for (const auto& name : fd.names) message << ' ' << name;
+            throw std::runtime_error(message.str());
+        }
+    }
+    fixed_names_ = fd.names;
+    fixed_references_.clear();
+    for (size_t c = 0; c < cats.size(); ++c) {
+        std::set<std::string> levels;
+        for (const auto& record : recs) levels.insert(record.cats[c]);
+        fixed_references_.emplace_back(cats[c], *levels.begin());
+        std::cout << "Method 2 categorical " << cats[c] << " reference=" << *levels.begin()
+                  << " (" << levels.size() << " fitted levels)";
+        if (levels.size() == 1) std::cout << ", no contrast columns";
+        std::cout << "\n";
+    }
+    std::cout << "Method 2 fixed design: records=" << n_rec << " p=" << fd.p << " columns:";
+    for (const auto& name : fixed_names_) std::cout << ' ' << name;
+    std::cout << "\n";
     n_phenotyped_ = n_rec;
 
     // Phase D: diagonal effective records (Leite et al. 2024 Eq. 9) for the
@@ -1793,7 +1973,8 @@ void SingleStepModel::solveGeneticEvaluation() {
         std::cout << "Fixed VC: Va=" << sigma2_a_backsolve_
                   << " Ve=" << sigma2_e_backsolve_ << "\n";
     }
-    if (!(sigma2_a_backsolve_ > 0.0) || !(sigma2_e_backsolve_ > 0.0)) {
+    if (!std::isfinite(sigma2_a_backsolve_) || !std::isfinite(sigma2_e_backsolve_) ||
+        !(sigma2_a_backsolve_ > 0.0) || !(sigma2_e_backsolve_ > 0.0)) {
         throw std::runtime_error("ssGBLUP requires positive variance components Va > 0 and Ve > 0");
     }
     double lambda = sigma2_e_backsolve_ / sigma2_a_backsolve_;
@@ -1806,11 +1987,16 @@ void SingleStepModel::solveGeneticEvaluation() {
         ImplicitMME implicit_mme(recs, fd, comps, {lambda});
         MMELHSBuilder rhs_builder(recs, fd, comps, /*build_matrix=*/false);
         Eigen::VectorXd rhs = rhs_builder.build_rhs(recs, fd, implicit_mme.dim);
+        if (!rhs.allFinite() || !implicit_mme.diag.allFinite() ||
+            (implicit_mme.diag.array() <= 0).any())
+            throw std::runtime_error("Invalid Method 2 PCG RHS or preconditioner diagonal");
         MatrixFreePCG pcg(implicit_mme.dim);
         long long mult_calls = 0;
         pcg.setMultOp([&](const Eigen::VectorXd& v, Eigen::VectorXd& out) {
             ++mult_calls;
             implicit_mme.multiply(v, out);
+            if (!out.allFinite() || (v.squaredNorm() > 0.0 && !(v.dot(out) > 0.0)))
+                throw std::runtime_error("Method 2 PCG encountered invalid or non-positive curvature");
         });
         pcg.setPrecondOp([&](const Eigen::VectorXd& v, Eigen::VectorXd& out) {
             out = v.cwiseQuotient(implicit_mme.diag);
@@ -1820,21 +2006,26 @@ void SingleStepModel::solveGeneticEvaluation() {
         implicit_mme.multiply(sol, Ax);
         solver_residual_ = (rhs - Ax).norm() / (1.0 + rhs.norm());
         solver_iterations_ = (int)(mult_calls - 1);
-        const bool pcg_converged_early = solver_iterations_ < options_.ssgwas_pcg_maxit;
-        solver_converged_ = pcg_converged_early || (solver_residual_ <= options_.ssgwas_pcg_tol);
+        solver_converged_ = std::isfinite(solver_residual_) && solver_residual_ <= options_.ssgwas_pcg_tol;
         std::cout << "MME solved with matrix-free PCG in " << solver_iterations_
                   << " iterations; relative residual=" << solver_residual_
                   << " converged=" << (solver_converged_ ? "yes" : "no") << "\n";
     } else {
-        MMELHSBuilder builder(recs, fd, comps, /*build_matrix=*/true);
+        const char* lookup_option = std::getenv("COSMICSCANNER_SSGWAS_COMPRESSED_MME_INDEX");
+        const bool indexed_lookup = lookup_option && std::string(lookup_option) == "1";
+        MMELHSBuilder builder(recs, fd, comps, /*build_matrix=*/true, indexed_lookup);
         Eigen::SparseMatrix<double> lhs = builder.build_lhs({lambda});
         Eigen::VectorXd rhs = builder.build_rhs(recs, fd, builder.get_dim());
         Eigen::SimplicialLDLT<Eigen::SparseMatrix<double>> ldlt;
+        if (!rhs.allFinite()) throw std::runtime_error("Non-finite Method 2 MME RHS");
         ldlt.compute(lhs);
-        if (ldlt.info() != Eigen::Success) {
+        if (ldlt.info() != Eigen::Success || !ldlt.vectorD().allFinite() ||
+            (ldlt.vectorD().array() <= 0).any()) {
             throw std::runtime_error("ssGBLUP MME SimplicialLDLT factorization failed");
         }
         sol = ldlt.solve(rhs);
+        if (ldlt.info() != Eigen::Success)
+            throw std::runtime_error("Method 2 MME LDLT solve failed");
         Eigen::VectorXd Ax = lhs * sol;
         solver_residual_ = (rhs - Ax).norm() / (1.0 + rhs.norm());
         solver_converged_ = solver_residual_ <= 1e-6;
@@ -1848,6 +2039,9 @@ void SingleStepModel::solveGeneticEvaluation() {
     }
     t_solve_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
+    if (!sol.allFinite() || !solver_converged_)
+        throw std::runtime_error("Method 2 MME did not converge to a finite solution (relative residual " +
+                                 format_sci(solver_residual_, 6) + ")");
     beta_hat_ = sol.head(fd.p);
     a_hat_ = sol.tail(sol.size() - fd.p);
     if (a_hat_.size() != n_ped_) {
@@ -1897,14 +2091,20 @@ void SingleStepModel::backsolveSnpEffects() {
     // Z = standardized genotype matrix over the genotyped samples; the subset
     // multiply_Zt_v uses v(k) <-> keep_indices[k], so q is in genotyped order.
     Eigen::VectorXd zt_q;
-    plink_reader_->multiply_Zt_v(q, zt_q, geno_full_idx_,
-                                 options_.n_threads > 0 ? options_.n_threads : 1);
+    if (dosage_source_) {
+        DosageSampleMapping samples;
+        for (int i : geno_full_idx_) samples.source_indices.push_back(static_cast<std::size_t>(i));
+        zt_q = dosageStandardizedTranspose(*dosage_source_, dosage_statistics_, q, samples);
+    } else {
+        plink_reader_->multiply_Zt_v(q, zt_q, geno_full_idx_, options_.n_threads);
+    }
     ++point_multiply_zt_v_calls_;
+    if (!zt_q.allFinite()) throw std::runtime_error("Non-finite Method 2 SNP back-solve");
 
     // SNP list: all SNPs of the PLINK files; extract/exclude restrict the output.
-    const auto& bim = plink_reader_->getBimInfo();
-    const auto& means = plink_reader_->getMeans();
-    const auto& inv_stds = plink_reader_->getInvStds();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
+    const auto& means = dosage_source_ ? dosage_statistics_.means : plink_reader_->getMeans();
+    const auto& inv_stds = dosage_source_ ? dosage_statistics_.inv_stds : plink_reader_->getInvStds();
     const std::unordered_set<std::string> extract_set = loadSnpIdSet(options_.extract_file);
     const std::unordered_set<std::string> exclude_set = loadSnpIdSet(options_.exclude_file);
 
@@ -2059,10 +2259,12 @@ void SingleStepModel::computeSnpPvaluesExact() {
     Eigen::VectorXd e = Eigen::VectorXd::Zero(dim);
     Eigen::VectorXd x(dim);
     for (int j = 0; j < ng; ++j) {
-        e(genotyped_indices_[j] + 1) = 1.0;  // column 0 = intercept
+        e(genotyped_indices_[j] + beta_hat_.size()) = 1.0;
         x = ldlt.solve(e);
-        e(genotyped_indices_[j] + 1) = 0.0;
-        for (int k = 0; k < ng; ++k) cinv_gg_(k, j) = x(genotyped_indices_[k] + 1);
+        if (ldlt.info() != Eigen::Success || !x.allFinite())
+            throw std::runtime_error("Non-finite or failed Method 2 selected PEV solve");
+        e(genotyped_indices_[j] + beta_hat_.size()) = 0.0;
+        for (int k = 0; k < ng; ++k) cinv_gg_(k, j) = x(genotyped_indices_[k] + beta_hat_.size());
     }
     double max_asym = 0.0;
     for (int j = 0; j < ng; ++j)
@@ -2070,16 +2272,33 @@ void SingleStepModel::computeSnpPvaluesExact() {
             double a = std::fabs(cinv_gg_(k, j) - cinv_gg_(j, k));
             if (a > max_asym) max_asym = a;
         }
-    cinv_gg_.noalias() = 0.5 * (cinv_gg_ + cinv_gg_.transpose());  // symmetrize
+    cinv_gg_ = (0.5 * (cinv_gg_ + cinv_gg_.transpose())).eval();  // symmetrize
     cinv_gg_max_asym_ = format_sci(max_asym, 6);
     t_pev_inverse_ = secs(t0);
 
-    // --- Var(u_hat_g) = G_eval * sigma_a2 - sigma_e2 * Cinv_gg ---
-    // G_eval = G_bs_ (final blended matrix used in H^-1 / MME; H_gg block).
-    // G_backsolve (effect operator inverse) = Ginv_bs_tuned_ when blend-a22,
-    // else Ginv_bs_ - captured below via the same selection as backsolveSnpEffects.
+    // Marginal precision of the same H used by the MME. The untyped
+    // Schur complement uses A_inv_; the correction uses the actual A22_inv_.
     t0 = now_t();
-    vhat_g_ = sigma2_a_backsolve_ * G_bs_ - sigma2_e_backsolve_ * cinv_gg_;
+    A22InverseOperator pedigree_schur(A_inv_, genotyped_indices_);
+    Eigen::MatrixXd hgg_precision(ng, ng);
+    constexpr int block_size = 64;
+    for (int start = 0; start < ng; start += block_size) {
+        const int width = std::min(block_size, ng - start);
+        Eigen::MatrixXd basis = Eigen::MatrixXd::Zero(ng, width);
+        basis.middleRows(start, width).setIdentity();
+        hgg_precision.middleCols(start, width) = pedigree_schur.apply(basis);
+    }
+    hgg_precision.noalias() += options_.h_tau * Ginv_bs_;
+    hgg_precision.noalias() -= options_.h_omega * A22_inv_;
+    if (!hgg_precision.allFinite())
+        throw std::runtime_error("Exact Method 2 marginal H precision is non-finite");
+    Eigen::LLT<Eigen::Ref<Eigen::MatrixXd>> prior_factor(hgg_precision);
+    if (prior_factor.info() != Eigen::Success)
+        throw std::runtime_error("Exact Method 2 marginal H precision is not positive definite");
+    Eigen::MatrixXd hgg = prior_factor.solve(Eigen::MatrixXd::Identity(ng, ng));
+    vhat_g_ = sigma2_a_backsolve_ * hgg - sigma2_e_backsolve_ * cinv_gg_;
+    if (!hgg.allFinite() || !vhat_g_.allFinite() || (cinv_gg_.diagonal().array() <= 0).any())
+        throw std::runtime_error("Exact Method 2 PEV or predictor covariance is invalid");
     t_pev_vhat_ = secs(t0);
 
     // --- PSD diagnostics of Var(u_hat_g) (C0 gate; exact mode) ---
@@ -2130,7 +2349,7 @@ void SingleStepModel::computeSnpPvaluesExact() {
         const Eigen::MatrixXd& effect_inverse = options_.ssgwas_blend_a22 ? Ginv_bs_tuned_ : Ginv_bs_;
         ExactSnpUncertaintyScanInput input{
             *plink_reader_, snp_effect_allele_, snp_keep_indices_, geno_full_idx_,
-            G_bs_, vhat_g_, &effect_inverse, nullptr, sigma2_a_backsolve_, S_2pq_,
+            hgg, vhat_g_, &effect_inverse, nullptr, sigma2_a_backsolve_, S_2pq_,
             options_.ssgwas_pev_scan_block_size};
         acceptExactScanResult(BatchedExactSnpUncertaintyScanner().scan(input));
         std::cout << "SNP p-values (exact, batched selected covariance): " << pev_scan_variants_tested_ << " SNPs\n";
@@ -2141,8 +2360,8 @@ void SingleStepModel::computeSnpPvaluesExact() {
     t0 = now_t();
     const Eigen::MatrixXd& ginv_eff =
         options_.ssgwas_blend_a22 ? Ginv_bs_tuned_ : Ginv_bs_;
-    const auto& bim = plink_reader_->getBimInfo();
-    const auto& inv_stds = plink_reader_->getInvStds();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
+    const auto& inv_stds = dosage_source_ ? dosage_statistics_.inv_stds : plink_reader_->getInvStds();
     const int m = static_cast<int>(bim.size());
     const double S = S_2pq_;
     snp_se_allele_.assign(m, 0.0);
@@ -2182,11 +2401,16 @@ void SingleStepModel::computeSnpPvaluesExact() {
         mcol.noalias() = zcol / inv_std;  // a_hat_g-scale M column on genotyped animals
         w.noalias() = ginv_eff * mcol;    // G_backsolve^-1 * M_j (the B_j weight)
         t1.noalias() = vhat_g_ * w;
-        t2.noalias() = G_bs_ * w;
+        t2.noalias() = hgg * w;
         double var_effect = w.dot(t1) / (S * S);
         double var_scale = sigma2_a_backsolve_ * w.dot(t2) / (S * S);  // positive-scale for tolerance
         double ea = snp_effect_allele_(j);
         double tol_j = 1e-10 * std::max(1.0, std::fabs(var_scale));
+        if (!std::isfinite(var_effect) || !std::isfinite(var_scale) || !std::isfinite(ea)) {
+            ++n_pec_failure_;
+            snp_pvalue_status_[j] = "NUMERICAL_FAILURE";
+            continue;
+        }
         if (var_effect < 0.0) {
             if (var_effect >= -tol_j) {
                 var_effect = 0.0;
@@ -2204,16 +2428,18 @@ void SingleStepModel::computeSnpPvaluesExact() {
         }
         double se = std::sqrt(var_effect);
         snp_se_allele_[j] = se;
+        if (se <= 1e-15 * std::max(1.0, std::fabs(ea))) {
+            ++n_zero_se_;
+            snp_pvalue_status_[j] = "ZERO_SE";
+            continue;
+        }
         double z = ea / se;
         snp_z_[j] = z;
         double p = std::erfc(std::fabs(z) / std::sqrt(2.0));
         if (!(p > 0.0)) p = 0.0;  // underflow to 0 for |z| > ~38
         snp_p_[j] = p;
         snp_log10p_[j] = p > 0.0 ? -std::log10(p) : 320.0;
-        if (se <= 1e-15 * std::max(1.0, std::fabs(ea))) {
-            ++n_zero_se_;
-            snp_pvalue_status_[j] = "ZERO_SE";
-        } else if (snp_pvalue_status_[j] == "NA") {
+        if (snp_pvalue_status_[j] == "NA") {
             snp_pvalue_status_[j] = "OK";
         }
     }
@@ -2360,10 +2586,12 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
     Eigen::VectorXd e = Eigen::VectorXd::Zero(dim);
     Eigen::VectorXd x(dim);
     for (int j = 0; j < nc; ++j) {
-        e(genotyped_indices_[core_indices_[j]] + 1) = 1.0;  // column 0 = intercept
+        e(genotyped_indices_[core_indices_[j]] + beta_hat_.size()) = 1.0;
         x = ldlt.solve(e);
-        e(genotyped_indices_[core_indices_[j]] + 1) = 0.0;
-        for (int k = 0; k < nc; ++k) cinv_cc_(k, j) = x(genotyped_indices_[core_indices_[k]] + 1);
+        if (ldlt.info() != Eigen::Success || !x.allFinite())
+            throw std::runtime_error("Non-finite or failed Method 2 APY selected PEV solve");
+        e(genotyped_indices_[core_indices_[j]] + beta_hat_.size()) = 0.0;
+        for (int k = 0; k < nc; ++k) cinv_cc_(k, j) = x(genotyped_indices_[core_indices_[k]] + beta_hat_.size());
     }
     double max_asym = 0.0;
     for (int j = 0; j < nc; ++j)
@@ -2371,7 +2599,7 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
             double a = std::fabs(cinv_cc_(k, j) - cinv_cc_(j, k));
             if (a > max_asym) max_asym = a;
         }
-    cinv_cc_.noalias() = 0.5 * (cinv_cc_ + cinv_cc_.transpose());  // symmetrize
+    cinv_cc_ = (0.5 * (cinv_cc_ + cinv_cc_.transpose())).eval();  // symmetrize
     cinv_cc_max_asym_ = format_sci(max_asym, 6);
     t_pev_inverse_ = secs(t0);
 
@@ -2388,6 +2616,8 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
 
     // --- PSD diagnostics of Var(u_hat_core) (same convention as the C1 exact
     // mode: RELATIVE tolerance; float32 GRM eps32 ~ 1.2e-7 safety factor 10) ---
+    if (!vhat_c_.allFinite() || (cinv_cc_.diagonal().array() <= 0).any())
+        throw std::runtime_error("Method 2 APY selected PEV or predictor covariance is invalid");
     double max_abs_eig = vhat_c_.diagonal().cwiseAbs().maxCoeff();
     double min_eig = 0.0, max_eig = 1.0;
     Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> eig;
@@ -2445,8 +2675,8 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
     // --- Per-SNP scan: Var(EA_j) = w_c' Var(u_hat_core) w_c / S^2,
     //     w_c = (G_backsolve^-1)_cc M_cj (core rows only; Eq. 7) ---
     t0 = now_t();
-    const auto& bim = plink_reader_->getBimInfo();
-    const auto& inv_stds = plink_reader_->getInvStds();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
+    const auto& inv_stds = dosage_source_ ? dosage_statistics_.inv_stds : plink_reader_->getInvStds();
     const int m = (int)bim.size();
     const double S = S_2pq_;
     snp_se_allele_.assign(m, 0.0);
@@ -2494,6 +2724,11 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
         double var_scale = sigma2_a_backsolve_ * w_c.dot(t2_c) / (S * S);
         double ea = snp_effect_allele_(j);
         double tol_j = 1e-10 * std::max(1.0, std::fabs(var_scale));
+        if (!std::isfinite(var_effect) || !std::isfinite(var_scale) || !std::isfinite(ea)) {
+            ++n_pec_failure_;
+            snp_pvalue_status_[j] = "NUMERICAL_FAILURE";
+            continue;
+        }
         if (var_effect < 0.0) {
             if (var_effect >= -tol_j) {
                 var_effect = 0.0;
@@ -2520,16 +2755,18 @@ void SingleStepModel::computeSnpPvaluesApyExact() {
             snp_z_[j] = snp_p_[j] = snp_log10p_[j] = std::numeric_limits<double>::quiet_NaN();
             continue;
         }
+        if (se <= 1e-15 * std::max(1.0, std::fabs(ea))) {
+            ++n_zero_se_;
+            snp_pvalue_status_[j] = "ZERO_SE";
+            continue;
+        }
         double z = ea / se;
         snp_z_[j] = z;
         double p = std::erfc(std::fabs(z) / std::sqrt(2.0));
         if (!(p > 0.0)) p = 0.0;  // underflow to 0 for |z| > ~38
         snp_p_[j] = p;
         snp_log10p_[j] = p > 0.0 ? -std::log10(p) : 320.0;
-        if (se <= 1e-15 * std::max(1.0, std::fabs(ea))) {
-            ++n_zero_se_;
-            snp_pvalue_status_[j] = "ZERO_SE";
-        } else if (snp_pvalue_status_[j] == "NA") {
+        if (snp_pvalue_status_[j] == "NA") {
             snp_pvalue_status_[j] = "OK";
         }
     }
@@ -2852,8 +3089,8 @@ void SingleStepModel::writePvalueFile() const {
     std::ofstream ofs(path);
     ofs << std::setprecision(15);
     ofs << "CHR\tSNP\tBP\tA1\tA2\tFREQ\tEFFECT_ALLELE\tSE_ALLELE\tVAR_EFFECT\tZ\tP\tLOG10P\tSTATUS\n";
-    const auto& bim = plink_reader_->getBimInfo();
-    const auto& means = plink_reader_->getMeans();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
+    const auto& means = dosage_source_ ? dosage_statistics_.means : plink_reader_->getMeans();
     for (int j : snp_keep_indices_) {
         const auto& row = bim[j];
         double mean_dos = j < (int)means.size() ? means[j] : NAN;
@@ -2878,6 +3115,24 @@ void SingleStepModel::writePvalueFile() const {
     std::cout << "Wrote " << path << "\n";
 }
 
+void SingleStepModel::writeExactPevFile() const {
+    const std::string path = options_.out_prefix + ".ss_backsolve.pev.txt";
+    std::ofstream out(path);
+    out << std::setprecision(17) << "ID\tPEV\n";
+    for (int j = 0; j < n_genotyped_; ++j)
+        out << genotyped_ids_[j] << '\t' << sigma2_e_backsolve_ * cinv_gg_(j, j) << '\n';
+    if (!out) throw std::runtime_error("Cannot write Method 2 PEV: " + path);
+}
+
+void SingleStepModel::writeFixedEffectsFile() const {
+    const std::string path = options_.out_prefix + ".ss_backsolve.fixed.txt";
+    std::ofstream out(path);
+    out << std::setprecision(17) << "COLUMN\tBETA\n";
+    for (Eigen::Index j = 0; j < beta_hat_.size(); ++j)
+        out << fixed_names_[j] << '\t' << beta_hat_(j) << '\n';
+    if (!out) throw std::runtime_error("Cannot write Method 2 fixed estimates: " + path);
+}
+
 void SingleStepModel::writeEbvFile() const {
     const std::string path = options_.out_prefix + ".ss_backsolve.ebv.txt";
     std::ofstream ofs(path);
@@ -2899,8 +3154,8 @@ void SingleStepModel::writeSnpFile() const {
     std::ofstream ofs(path);
     ofs << std::setprecision(15);
     ofs << "CHR\tSNP\tBP\tA1\tA2\tFREQ\tEFFECT_ALLELE\tSNP_EFFECT_STD\tSNP_VARIANCE\tPCT_GENETIC_VARIANCE\n";
-    const auto& bim = plink_reader_->getBimInfo();
-    const auto& means = plink_reader_->getMeans();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
+    const auto& means = dosage_source_ ? dosage_statistics_.means : plink_reader_->getMeans();
     for (int j : snp_keep_indices_) {
         const auto& row = bim[j];
         double pct = total_snp_variance_ > 0.0 ? snp_variance_(j) / total_snp_variance_ : 0.0;
@@ -2922,7 +3177,7 @@ void SingleStepModel::writeWindowFile() const {
     std::ofstream ofs(path);
     ofs << std::setprecision(15);
     ofs << "CHR\tWINDOW_START_BP\tWINDOW_END_BP\tFIRST_SNP\tLAST_SNP\tN_SNP\tWINDOW_VARIANCE\tPCT_GENETIC_VARIANCE\n";
-    const auto& bim = plink_reader_->getBimInfo();
+    const auto& bim = dosage_source_ ? dosage_bim_ : plink_reader_->getBimInfo();
     const int n = (int)snp_keep_indices_.size();
     // Sliding SNP-count windows; never crossing chromosome boundaries.
     int s = 0;
@@ -2959,12 +3214,16 @@ void SingleStepModel::writeWindowFile() const {
 void SingleStepModel::writeMetaFile() const {
     std::string path = options_.out_prefix + ".ss_backsolve.meta.txt";
     std::ofstream ofs(path);
+    ofs << "FIXED_EFFECT_COUNT\t" << fixed_names_.size() << "\n";
+    for (const auto& name : fixed_names_) ofs << "FIXED_EFFECT_COLUMN\t" << name << "\n";
+    for (const auto& reference : fixed_references_)
+        ofs << "FIXED_EFFECT_REFERENCE_" << reference.first << '\t' << reference.second << "\n";
     ofs << "MODEL\tssGBLUP-derived back-solving ssGWAS (Method 2)\n"
-        << "GENETIC_EVALUATION\tfull-animal MME  y = Xb + Za + e (X = intercept in v1),  a ~ N(0, H*Va)\n"
+        << "GENETIC_EVALUATION\tfull-animal MME  y = Xb + Za + e,  a ~ N(0, H*Va)\n"
         << "HINV\tA^-1 + [tau*Ginv - omega*A22inv] on genotyped block ("
         << (options_.ssgwas_hinv_mode == "operator" ? "operator-only" : "dense-reference")
         << " MME path)\n"
-        << "INPUT_FORMAT\tPLINK .bed/.bim/.fam only in v1 (BGEN/PGEN rejected)\n"
+        << "INPUT_FORMAT\t" << (dosage_source_ ? "Native FP64 supplied-QC dosage CSV" : "PLINK .bed/.bim/.fam only in v1 (BGEN/PGEN rejected)") << "\n"
         << "TAU\t" << options_.h_tau << "\n"
         << "OMEGA\t" << options_.h_omega << "\n"
         << "G_METHOD\tVanRaden (M M' / S)\n"
@@ -2995,9 +3254,13 @@ void SingleStepModel::writeMetaFile() const {
         << "ALLELE_FREQUENCY_SOURCE\tgenotyped-sample mean dosage (reader snp_means)\n"
         << "GENOTYPE_CENTERING\tx - mean (M matrix of VanRaden G)\n"
         << "GENOTYPE_SCALING\tnone for G; multiply_Zt_v uses (x-mean)/sd internally, undone by 1/inv_std\n"
-        << "BACKSOLVE_FORMULA\teffect_allele = (Z' q)/(std * S); effect_std = effect_allele * std; q = G^-1 a_hat_g; S = sum 2p(1-p)\n"
+        << "BACKSOLVE_FORMULA\t" << (dosage_source_
+            ? "EA = (Z' q)/(inv_std * S); gamma = EA/inv_std; inv_std = 1/sqrt(2p(1-p)); q = G_effect_inverse * a_g"
+            : "effect_allele = (Z' q)/(std * S); effect_std = effect_allele * std; q = G^-1 a_hat_g; S = sum 2p(1-p)") << "\n"
         << "EFFECT_SCALE\tper allele dosage (M = x - mean centering)\n"
-        << "EFFECT_SCALE_STD\tper standardized-genotype SD: EFFECT_ALLELE * sd (SNP_EFFECT_STD); Z * SNP_EFFECT_STD = M * EFFECT_ALLELE = GEBV on genotyped block\n"
+        << "EFFECT_SCALE_STD\t" << (dosage_source_
+            ? "EA * sd; Z * gamma = M * EA = G_raw * G_effect_inverse * a_g; blending need not reproduce a_g"
+            : "per standardized-genotype SD: EFFECT_ALLELE * sd (SNP_EFFECT_STD); Z * SNP_EFFECT_STD = M * EFFECT_ALLELE = GEBV on genotyped block") << "\n"
         << "SNP_VARIANCE_DEFINITION\t2p_j(1-p_j) * EFFECT_ALLELE_j^2 (per-marker marginal additive variance; the per-SNP-entry interpretation is the sample variance Var(M_j * EA_j) with consistency factor (n-1)/n)\n"
         << "WINDOW_VARIANCE_DEFINITION\tsum over window SNPs of 2p_j(1-p_j)*effect_allele_j^2 (Definition A, marker-marginal variances summed; NOT Var(M_win * alpha_win), which differs under LD)\n"
         << "PCT_VARIANCE_DENOMINATOR\tsum_j 2p_j(1-p_j)*effect_allele_j^2 (total SNP variance); PCT is per-marker share of this sum, not of additive genetic variance sigma2_a\n"
@@ -3071,7 +3334,7 @@ void SingleStepModel::writeMetaFile() const {
             << "PEV_SCALE\tSIGMA_E2 * C_LAMBDA_INV (PEV(a) = sigma_e2 * (C_lambda^-1); variance of predictor Var(u_hat_g) = G_eval*sigma_a2 - sigma_e2*Cinv_gg)\n"
             << "EFFECT_SCALE\tALLELE_DOSAGE (EFFECT_ALLELE)\n"
             << "BACKSOLVE_OPERATOR\tB_j = M_j' * G_backsolve^-1 / S (same operator for effect and variance)\n"
-            << "G_EVALUATION_CONVENTION\tblended Gw (final, as in H^-1 genotyped block; H_gg = Gw)\n"
+            << "G_EVALUATION_CONVENTION\tHgg from actual marginal Schur precision\n"
             << "G_BACKSOLVE_CONVENTION\t" << effect_ginv_name_
             << " (tuned-unblended G*^-1 when --ssgwas-blend-a22, else blended Gw^-1)\n"
             << "TUNE_G\t" << (options_.ssgwas_tune_g ? "true" : "false") << "\n"
@@ -3235,7 +3498,7 @@ void SingleStepModel::writeMetaFile() const {
             << "APY_GCC_MAX_LDLT_PIVOT\t" << apy_gcc_max_diag_d_ << "\n"
             << "APY_MNN_MIN\t" << apy_mnn_min_ << "\n"
             << "APY_MNN_MAX\t" << apy_mnn_max_ << "\n"
-            << "MME_DIMENSION\t" << (n_ped_ + 1) << "\n"
+            << "MME_DIMENSION\t" << (n_ped_ + beta_hat_.size()) << "\n"
             << "MME_INVERSE_METHOD\tNONE (no selected inverse; Eq. 8 C_core_approx only)\n"
             << "MME_SCALE\tLAMBDA_FORM (C_lambda solves [X'X X'Z; Z'X Z'Z+lambda*Hinv], lambda = Ve/Va; genotyped block = tau*G_APY^-1 - omega*A22^-1)\n"
             << "PEV_SCALE\tSIGMA_E2 * Kc^-1 (approximate core PEV; Kc is Leite Eq. 8 Schur precision)\n"
@@ -3321,6 +3584,15 @@ void SingleStepModel::writeMetaFile() const {
             << "SOLVER_CONVERGED\t" << (solver_converged_ ? "true" : "false") << "\n";
     } else {
         ofs << "P_VALUE_METHOD\tOFF\n";
+    }
+    if (dosage_source_) {
+        ofs << "DOSAGE_SHA256\t" << dosage_source_->metadata().sha256 << "\n"
+            << "DOSAGE_AXIS\t" << dosage_source_->metadata().encoding_axis << "\n"
+            << "DOSAGE_QC\tProvided QC-passed set; no additional HWE/MAF/extract/exclude\n"
+            << "DOSAGE_MISSING\tExplicit mask; observed mean centering, masked contribution zero\n"
+            << "DOSAGE_GRM_MARKERS\t" << dosage_statistics_.grm_markers.source_indices.size() << "\n"
+            << "DOSAGE_EFFECT_MARKERS\t" << dosage_statistics_.effect_markers.source_indices.size() << "\n"
+            << "DOSAGE_LOCATIONS\tUNKNOWN; chromosome0/position0, no biological windows inferred\n";
     }
     ofs.close();
     std::cout << "Wrote " << path << "\n";

@@ -11,6 +11,8 @@
 #include <vector>
 #include "config.h"
 #include "gwas_app.h"
+#include "models/repeatability_ss_cli.h"
+#include "models/covariance_gls.h"
 #include "solver_planner.h"
 #include "cli_frontend.h"
 
@@ -201,6 +203,8 @@ void print_usage(const char* prog_name) {
     cout << "  --vcf-tbi <file>       Tabix index file for VCF (optional if .tbi alongside)\n";
     cout << "  --vcf-sample <file>    Sample mapping file for VCF (optional)\n";
     cout << "  --hmp <file>           Standard HapMap file (11 metadata columns + samples)\n";
+    cout << "  --backsolve-dosage-csv <file> Native FP64 supplied-QC CSV (opt-in, fixed-VC Global backsolve)\n";
+    cout << "  --backsolve-dosage-sha256 <hex> Required original CSV SHA256\n";
     cout << "  --geno-matrix <file>   Text genotype matrix (default: variant rows, sample columns)\n";
     cout << "  --geno-var <file>      Text variant metadata: ID CHROM POS REF ALT\n";
     cout << "  --geno-sample <file>   Optional text sample metadata: IID or FID IID\n";
@@ -226,6 +230,7 @@ void print_usage(const char* prog_name) {
     cout << "  --pheno/-p <file>      Phenotype file: FID IID [TIME] VALUE\n";
     cout << "  --mpheno/-n <n>        Phenotype column number, 1-indexed (default: 1)\n";
     cout << "  --tpheno <n>           Time column number for repeatability/RRM\n";
+    cout << "  --covariance-gls     Independent fixed SNP GLS; see --covariance-gls --help\n";
     cout << "  --qcovar <file>        Quantitative covariates: FID IID VAL1 VAL2 ...\n";
     cout << "  --covar <file>         Categorical covariates: FID IID CAT1 CAT2 ...\n";
     cout << "\n=== INPUT ADAPTATION MVP ===\n";
@@ -255,7 +260,7 @@ void print_usage(const char* prog_name) {
     cout << "  --hwe <float>          HWE exact test p-value filter (default: 0.0, disabled)\n";
     cout << "  --gwas                 Run standard GWAS; some model flags enable scans implicitly\n";
     cout << "  --model <name>         Model family: lmm, lm, multivariate, repeatability, rrm,\n";
-    cout << "                          animal, maternal, ssgwas, common-env, threshold, count, ordinal, gxe\n";
+    cout << "                          animal, maternal, ssgwas, repeatability-ssgwas, common-env, threshold, count, ordinal, gxe\n";
     cout << "                          Legacy --model lmm-eb/eb-lmm remains an EB modifier.\n";
     cout << "                          Documented analysis commands should include it explicitly.\n";
     cout << "  --no-loco              Disable leave-one-chromosome-out (run global)\n";
@@ -388,6 +393,9 @@ void print_usage(const char* prog_name) {
     cout << "  --ped <file>           Pedigree: ID SIRE DAM (no header)\n";
     cout << "  --genotyped-list <f>   File listing genotyped individual IDs\n";
     cout << "  --write-ebv            C: reserved Method-1 output switch, writer not implemented\n";
+    cout << "       Method 2 fixed effects: --covar CAT_FILE and --qcovar QUANT_FILE\n";
+    cout << "       Files: FID IID columns, optional header. Covariates require fixed Va/Ve.\n";
+    cout << "       Categorical reference: first fitted level in lexical order.\n";
     cout << "  --h2-tau <f>          Genomic inverse scaling (default: 1.0)\n";
     cout << "  --h2-omega <f>        A22 inverse correction scaling (default: 1.0)\n";
     cout << "  --blend-g <f>         G blend weight with I (default: 0.05)\n";
@@ -602,6 +610,7 @@ int main(int argc, char* argv[]) {
 #endif
 
     try {
+    if (argc > 1 && string(argv[1]) == "--covariance-gls") return runCovarianceGls(argc, argv);
     const auto invocation = prepareCliInvocation(argc, argv);
     if (invocation.help) {
         if (invocation.help_topic == "all" || invocation.help_topic == "advanced") print_usage(argv[0]);
@@ -691,6 +700,8 @@ int main(int argc, char* argv[]) {
         else if (arg == "--vcf-tbi" && i + 1 < argc) { cfg.vcf_tbi_file = argv[++i]; }
         else if (arg == "--vcf-sample" && i + 1 < argc) { cfg.vcf_sample_file = argv[++i]; }
         else if (arg == "--hmp" && i + 1 < argc) { cfg.hmp_file = argv[++i]; }
+        else if (arg == "--backsolve-dosage-csv" && i + 1 < argc) { cfg.backsolve_dosage_csv = argv[++i]; }
+        else if (arg == "--backsolve-dosage-sha256" && i + 1 < argc) { cfg.backsolve_dosage_sha256 = argv[++i]; }
         else if (arg == "--geno-matrix" && i + 1 < argc) { cfg.geno_matrix_file = argv[++i]; }
         else if (arg == "--geno-var" && i + 1 < argc) { cfg.geno_var_file = argv[++i]; }
         else if (arg == "--geno-sample" && i + 1 < argc) { cfg.geno_sample_file = argv[++i]; }
@@ -797,6 +808,11 @@ int main(int argc, char* argv[]) {
         else if (arg == "--mv-emmvgwas-output" || arg == "--emmvgwas-output") { cfg.multivariate_emmvgwas_output = true; }
         else if ((arg == "--mv-emmvgwas-G" || arg == "--emmvgwas-G") && i + 1 < argc) { cfg.multivariate_emmvgwas_G_file = argv[++i]; }
         else if ((arg == "--mv-emmvgwas-R" || arg == "--emmvgwas-R") && i + 1 < argc) { cfg.multivariate_emmvgwas_R_file = argv[++i]; }
+        else if (arg == "--repeatability-ss-scan-cov" && i+1<argc) { cfg.repeatability_ss_scan_cov = argv[++i]; }
+        else if (arg == "--repeatability-ss-vc" && i+1<argc) { cfg.repeatability_ss_vc = argv[++i]; }
+        else if (arg == "--time-covariate" && i+1<argc) { cfg.repeatability_ss_time = argv[++i]; }
+        else if (arg == "--record-weight" && i+1<argc) { cfg.repeatability_ss_weight = argv[++i]; }
+        else if (arg == "--snp-block-size" && i+1<argc) { cfg.repeatability_ss_block_size = stoi(argv[++i]); }
         else if (arg == "--repeatability-model") { cfg.repeatability_model = true; cfg.run_gwas = true; }
         else if (arg == "--maternal-model") { cfg.maternal_model = true; cfg.run_gwas = true; }
         else if (arg == "--maternal-id" && i + 1 < argc) { cfg.maternal_id_col = stoi(argv[++i]); }
@@ -1042,6 +1058,13 @@ int main(int argc, char* argv[]) {
         else if ((arg == "--mref" || arg == "-mref") && i + 1 < argc) { cfg.multi_ref_file = argv[++i]; }
         else if ((arg == "--summary-blocks" || arg == "-nblock") && i + 1 < argc) { cfg.summary_block_count = stoi(argv[++i]); }
         else if (arg == "--make-grm-alg" && i + 1 < argc) { cfg.grm_alg = stoi(argv[++i]); }
+        else if (arg == "--loco-grm-cache-mib" && i + 1 < argc) {
+            std::string text = argv[++i];
+            std::size_t end = 0;
+            cfg.loco_grm_cache_mib = std::stod(text, &end);
+            if (end != text.size() || !std::isfinite(cfg.loco_grm_cache_mib) || cfg.loco_grm_cache_mib < 0.0)
+                throw std::runtime_error("--loco-grm-cache-mib expects a finite nonnegative value");
+        }
         else if (arg == "--make-grm-sparse") { cfg.make_grm_sparse = true; }
         else if (arg == "--sparse-cutoff" && i + 1 < argc) { cfg.sparse_cutoff = stod(argv[++i]); }
         else if (arg == "--gwas") { cfg.run_gwas = true; }
@@ -1202,6 +1225,11 @@ else if (arg == "--fastlmm-trace-threshold" && i + 1 < argc) { cfg.fastlmm_trace
     }
 
     applyCliModel(cfg, selected_cli_model, invocation);
+    if (cfg.repeatability_ssgwas) return runRepeatabilitySsCli(cfg, invocation.args);
+    for (const auto& arg : invocation.args)
+        if (arg == "--repeatability-ss-vc" || arg == "--repeatability-ss-scan-cov" || arg == "--time-covariate" ||
+            arg == "--record-weight" || arg == "--snp-block-size")
+            throw std::runtime_error(arg + " requires --model repeatability-ssgwas");
 
     if (cfg.skat_o || cfg.acat_v) {
         if (int(cfg.skat_o) + int(cfg.acat_v) + int(cfg.run_skat) + int(cfg.run_burden) != 1)
@@ -1331,10 +1359,34 @@ else if (arg == "--fastlmm-trace-threshold" && i + 1 < argc) { cfg.fastlmm_trace
         throw std::runtime_error("--ped requires --map");
     if (!ped_is_pedigree && !cfg.map_file.empty() && cfg.ped_file.empty())
         throw std::runtime_error("--map requires --ped");
-    const int genotype_sources = int(!cfg.bfile_prefix.empty()) + int(!cfg.bgen_file.empty()) +
+    const int genotype_sources = int(!cfg.backsolve_dosage_csv.empty()) + int(!cfg.bfile_prefix.empty()) + int(!cfg.bgen_file.empty()) +
         int(!cfg.pfile_prefix.empty() || !cfg.pgen_file.empty()) + int(!cfg.vcf_file.empty()) +
         int(!cfg.hmp_file.empty()) + int(!cfg.geno_matrix_file.empty()) + int(!cfg.npy_file.empty()) +
         (ped_is_pedigree ? 0 : int(!cfg.ped_file.empty()));
+    if (!cfg.backsolve_dosage_csv.empty()) {
+        if (cfg.make_grm || cfg.make_grm_sparse || cfg.pca || cfg.ld_prune ||
+            cfg.qc_requested || cfg.gemma_eigen || cfg.gemma_calccor ||
+            cfg.bslmm_mode > 0 || cfg.vc_mode > 0 || cfg.cojo ||
+            cfg.cojo_slct || cfg.cojo_joint || cfg.meta_analysis)
+            throw std::runtime_error("Native dosage input is restricted to the single-step backsolve workflow");
+        if (!(cfg.blend_g > 0.0 && cfg.blend_g <= 1.0) || cfg.ssgwas_hinv_mode != "dense")
+            throw std::runtime_error("Native dosage requires positive identity blending and dense H inverse");
+        if (!cfg.single_step_model || cfg.single_step_method != "backsolve" ||
+            !cfg.no_loco || cfg.ssgwas_solver != "ldlt" ||
+            cfg.ssgwas_pvalue_method != "off" || !cfg.ssgwas_vce.empty() ||
+            cfg.ssgwas_grm_mode == "streamed" || cfg.make_agh ||
+            cfg.min_hwe != 0 || cfg.min_maf != 0.01 || cfg.ssgwas_blend_a22 ||
+            !cfg.extract_file.empty() || !cfg.exclude_file.empty() ||
+            !cfg.convert_from.empty() || !cfg.convert_to.empty() ||
+            cfg.multivariate || cfg.repeatability_model || cfg.rrm_model ||
+            cfg.gxe_model || cfg.animal_model || cfg.maternal_model ||
+            cfg.common_env_model || cfg.threshold_model || cfg.count_model || cfg.survival_model)
+            throw std::runtime_error("Native dosage requires Global (--no-loco) fixed-VC direct LDLT backsolve, pvalue=off, supplied QC marker set; no extra QC, conflicting model or unqualified A22 preblend");
+        if (cfg.backsolve_dosage_sha256.empty())
+            throw std::runtime_error("--backsolve-dosage-csv requires --backsolve-dosage-sha256");
+    } else if (!cfg.backsolve_dosage_sha256.empty()) {
+        throw std::runtime_error("--backsolve-dosage-sha256 requires --backsolve-dosage-csv");
+    }
     if (genotype_sources > 1)
         throw std::runtime_error("Specify exactly one genotype source");
     if (!cfg.convert_from.empty() && cfg.convert_to.empty())

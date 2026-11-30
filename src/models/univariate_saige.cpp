@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "models/univariate_model.h"
 
 #include "association/generalized/saige_style.h"
@@ -107,7 +108,7 @@ Eigen::SparseMatrix<double> sparsifyKinship(const Eigen::MatrixXd& dense, double
 
 Eigen::SparseMatrix<double> computeLocoSparseKinship(
     const Eigen::MatrixXd& dense_global,
-    const GrmBuilder::SplitGrmResult& split,
+    const detail::BudgetedSplitGrm& split,
     const std::string& chrom,
     const std::vector<int>& keep_indices,
     double sparse_cutoff) {
@@ -133,7 +134,7 @@ Eigen::SparseMatrix<double> computeLocoSparseKinship(
     
     int n = dense_global.rows();
     Eigen::MatrixXd raw_chr_sub(n, n);
-    const Eigen::MatrixXd& raw_chr = split.per_chrom_raw[chrom_idx];
+    const Eigen::MatrixXd& raw_chr = split.chromosomeRaw(chrom_idx);
     for (int i = 0; i < n; ++i)
         for (int j = 0; j < n; ++j)
             raw_chr_sub(i, j) = raw_chr(keep_indices[i], keep_indices[j]);
@@ -527,27 +528,26 @@ void UnivariateModel::runSaigeStyle() {
     grm_opts.thread_num = options_.n_threads;
     grm_opts.extract_set = extract_set;
     grm_opts.exclude_set = exclude_set;
-    GrmBuilder::SplitGrmResult split_grm;
+    detail::BudgetedSplitGrm split_grm;
     std::set<std::string> chrom_labels_ordered(chrom_labels.begin(), chrom_labels.end());
 
     Eigen::MatrixXd dense_kinship;
     if (use_loco) {
         std::cout << "Building split GRM for SAIGE-style LOCO..." << std::endl;
         GrmBuilder::Options split_opts = grm_opts;
-        GrmBuilder split_builder(split_opts);
         if (generic_reader_) {
-            split_grm = split_builder.computeSplit(*generic_reader_, chrom_labels_ordered);
+            split_grm = detail::budgeted_split_grm(split_opts, *generic_reader_, chrom_labels_ordered, options_.loco_grm_cache_mib);
         } else if (is_vcf_) {
             vcf_reader_->loadVariantInfo();
-            split_grm = split_builder.computeSplit(*vcf_reader_, chrom_labels_ordered);
+            split_grm = detail::budgeted_split_grm(split_opts, *vcf_reader_, chrom_labels_ordered, options_.loco_grm_cache_mib);
         } else if (is_pgen_) {
             pgen_reader_->reset();
-            split_grm = split_builder.computeSplit(*pgen_reader_, chrom_labels_ordered);
+            split_grm = detail::budgeted_split_grm(split_opts, *pgen_reader_, chrom_labels_ordered, options_.loco_grm_cache_mib);
         } else if (is_bgen_) {
             bgen_reader_->reset();
-            split_grm = split_builder.computeSplit(*bgen_reader_, chrom_labels_ordered);
+            split_grm = detail::budgeted_split_grm(split_opts, *bgen_reader_, chrom_labels_ordered, options_.loco_grm_cache_mib);
         } else {
-            split_grm = split_builder.computeSplit(*plink_reader_, chrom_labels_ordered);
+            split_grm = detail::budgeted_split_grm(split_opts, *plink_reader_, chrom_labels_ordered, options_.loco_grm_cache_mib);
         }
         dense_kinship = split_grm.global;
     } else {

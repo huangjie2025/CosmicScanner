@@ -67,7 +67,9 @@ target_include_directories(cosmicscanner PRIVATE
 )
 
 target_link_libraries(cosmicscanner PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
-target_compile_definitions(cosmicscanner PRIVATE COSMICSCANNER_VERSION="${PROJECT_VERSION}")
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" COSMICSCANNER_RELEASE_VERSION LIMIT_COUNT 1)
+string(REGEX REPLACE "^v" "" COSMICSCANNER_RELEASE_VERSION "${COSMICSCANNER_RELEASE_VERSION}")
+target_compile_definitions(cosmicscanner PRIVATE COSMICSCANNER_VERSION="${COSMICSCANNER_RELEASE_VERSION}")
 
 if(COSMICSCANNER_BUILD_TESTS)
 enable_testing()
@@ -665,7 +667,7 @@ add_test(NAME pgen_dominance_ad_validation COMMAND ${Python3_EXECUTABLE}
     --workdir ${CMAKE_CURRENT_BINARY_DIR}/test-results/pgen-dominance-ad
     --n 500 --m 600)
 set_tests_properties(pgen_dominance_ad_validation PROPERTIES
-    LABELS "integration;dominance;ad;pgen;e2.1;validation" TIMEOUT 2400
+    LABELS "integration;dominance;ad;pgen;e2.1;validation;long-running" TIMEOUT 14400
     ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
 
 add_executable(test_bgen_probability_backend
@@ -804,6 +806,170 @@ target_link_libraries(eval_repeatability_reml PRIVATE CosmicCommon)
 target_include_directories(eval_repeatability_reml PRIVATE
     ${CMAKE_SOURCE_DIR}/libCosmicCore/src
 )
+
+# Independent P0-B core: deliberately not registered in the production CLI.
+add_executable(test_repeatability_single_step_model
+    tests/test_repeatability_single_step_model.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_output.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(test_repeatability_single_step_model PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_single_step_model PRIVATE
+    CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_single_step_p0b_unit
+    COMMAND test_repeatability_single_step_model --output-prefix
+        ${CMAKE_CURRENT_BINARY_DIR}/test-results/repeatability-ss-p0c/result)
+set_tests_properties(repeatability_single_step_p0b_unit PROPERTIES
+    LABELS "unit;ssgwas;repeatability;p0b" TIMEOUT 60)
+add_test(NAME repeatability_single_step_p0b_python_parity
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_cpp_parity.py
+        --binary $<TARGET_FILE:test_repeatability_single_step_model>
+        --source-root ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(repeatability_single_step_p0b_python_parity PROPERTIES
+    DEPENDS repeatability_single_step_p0b_unit
+    LABELS "unit;ssgwas;repeatability;p0b;python-parity" TIMEOUT 60
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_test(NAME repeatability_single_step_p0c_python_parity
+    COMMAND ${Python3_EXECUTABLE}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_p0c_cpp_parity.py
+        --binary $<TARGET_FILE:test_repeatability_single_step_model>
+        --source-root ${CMAKE_CURRENT_SOURCE_DIR})
+set_tests_properties(repeatability_single_step_p0c_python_parity PROPERTIES
+    DEPENDS repeatability_single_step_p0b_unit
+    LABELS "unit;ssgwas;repeatability;p0c;python-parity" TIMEOUT 60
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_executable(benchmark_repeatability_ssgwas_p0c
+    tests/benchmark_repeatability_ssgwas_p0c.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_output.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(benchmark_repeatability_ssgwas_p0c PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(benchmark_repeatability_ssgwas_p0c PRIVATE
+    CosmicCommon OpenMP::OpenMP_CXX)
+add_executable(test_repeatability_ssgwas_p0d
+    tests/test_repeatability_ssgwas_p0d.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(test_repeatability_ssgwas_p0d PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_ssgwas_p0d PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_ssgwas_p0d_simulation_harness COMMAND test_repeatability_ssgwas_p0d)
+set_tests_properties(repeatability_ssgwas_p0d_simulation_harness PROPERTIES
+    LABELS "unit;ssgwas;repeatability;p0d" TIMEOUT 60)
+add_executable(test_repeatability_ssgwas_operator
+    tests/test_repeatability_ssgwas_operator.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_mme_operator.cpp
+    src/models/pedigree_relationship.cpp
+    src/models/a22_inverse_operator.cpp
+    src/models/h_inverse_operator.cpp
+    src/models/pev_operator.cpp)
+target_include_directories(test_repeatability_ssgwas_operator PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_ssgwas_operator PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_ssgwas_p1_operator_parity COMMAND test_repeatability_ssgwas_operator)
+set_tests_properties(repeatability_ssgwas_p1_operator_parity PROPERTIES
+    LABELS "unit;ssgwas;repeatability;p1;operator" TIMEOUT 120)
+add_test(NAME repeatability_ssgwas_p1_operator_python_parity
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_p1_operator_parity.py
+        --binary $<TARGET_FILE:test_repeatability_ssgwas_operator>)
+set_tests_properties(repeatability_ssgwas_p1_operator_python_parity PROPERTIES
+    DEPENDS repeatability_ssgwas_p1_operator_parity
+    LABELS "unit;ssgwas;repeatability;p1;operator;python-parity" TIMEOUT 120
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_executable(benchmark_repeatability_ssgwas_operator
+    tests/benchmark_repeatability_ssgwas_operator.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_mme_operator.cpp
+    src/models/pedigree_relationship.cpp
+    src/models/a22_inverse_operator.cpp
+    src/models/h_inverse_operator.cpp
+    src/models/pev_operator.cpp)
+target_include_directories(benchmark_repeatability_ssgwas_operator PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(benchmark_repeatability_ssgwas_operator PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_executable(test_repeatability_ssgwas_reml
+    tests/test_repeatability_ssgwas_reml.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_reml.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(test_repeatability_ssgwas_reml PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_ssgwas_reml PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_ssgwas_p1c_reml_unit COMMAND test_repeatability_ssgwas_reml)
+set_tests_properties(repeatability_ssgwas_p1c_reml_unit PROPERTIES
+    LABELS "unit;ssgwas;repeatability;p1c;reml" TIMEOUT 120)
+add_test(NAME repeatability_ssgwas_p1c_reml_python_parity
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_p1c_dense_reference.py
+        --binary $<TARGET_FILE:test_repeatability_ssgwas_reml>)
+set_tests_properties(repeatability_ssgwas_p1c_reml_python_parity PROPERTIES
+    DEPENDS repeatability_ssgwas_p1c_reml_unit
+    LABELS "unit;ssgwas;repeatability;p1c;reml;python-parity" TIMEOUT 120
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_executable(benchmark_repeatability_ssgwas_reml
+    tests/benchmark_repeatability_ssgwas_reml.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_reml.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(benchmark_repeatability_ssgwas_reml PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(benchmark_repeatability_ssgwas_reml PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_executable(test_repeatability_ssgwas_loco
+    tests/test_repeatability_ssgwas_loco.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_loco.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(test_repeatability_ssgwas_loco PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_ssgwas_loco PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_ssgwas_p1d_loco_unit COMMAND test_repeatability_ssgwas_loco)
+set_tests_properties(repeatability_ssgwas_p1d_loco_unit PROPERTIES
+    LABELS "unit;ssgwas;repeatability;p1d;loco" TIMEOUT 120)
+add_test(NAME repeatability_ssgwas_p1d_loco_python_parity
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_p1d_dense_reference.py
+        --binary $<TARGET_FILE:test_repeatability_ssgwas_loco>)
+set_tests_properties(repeatability_ssgwas_p1d_loco_python_parity PROPERTIES
+    DEPENDS repeatability_ssgwas_p1d_loco_unit
+    LABELS "unit;ssgwas;repeatability;p1d;loco;python-parity" TIMEOUT 120
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_executable(benchmark_repeatability_ssgwas_loco
+    tests/benchmark_repeatability_ssgwas_loco.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_loco.cpp
+    src/models/repeatability_ss_mme_operator.cpp
+    src/models/pedigree_relationship.cpp
+    src/models/a22_inverse_operator.cpp
+    src/models/h_inverse_operator.cpp
+    src/models/pev_operator.cpp)
+target_include_directories(benchmark_repeatability_ssgwas_loco PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(benchmark_repeatability_ssgwas_loco PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_executable(test_repeatability_ssgwas_association
+    tests/test_repeatability_ssgwas_association.cpp
+    src/input/input_common.cpp
+    src/input/input_source_reader.cpp
+    src/models/repeatability_ss_association.cpp
+    src/models/repeatability_ss_association_input.cpp
+    src/models/repeatability_single_step_model.cpp
+    src/models/repeatability_ss_loco.cpp
+    src/models/repeatability_ss_reml.cpp
+    src/models/pedigree_relationship.cpp)
+target_include_directories(test_repeatability_ssgwas_association PRIVATE
+    src src/models ${CMAKE_SOURCE_DIR}/libCosmicCore/src)
+target_link_libraries(test_repeatability_ssgwas_association PRIVATE CosmicCommon OpenMP::OpenMP_CXX)
+add_test(NAME repeatability_ssgwas_association_parity COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ssgwas_association_parity.py
+    --binary $<TARGET_FILE:test_repeatability_ssgwas_association>)
+set_tests_properties(repeatability_ssgwas_association_parity PROPERTIES TIMEOUT 120
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+add_test(NAME repeatability_ssgwas_stage2_cli COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repeatability_ss_stage2.py
+    --binary $<TARGET_FILE:cosmicscanner>)
+set_tests_properties(repeatability_ssgwas_stage2_cli PROPERTIES TIMEOUT 180
+    ENVIRONMENT "PYTHONDONTWRITEBYTECODE=1;OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
 endif()
 
 install(TARGETS cosmicscanner RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})

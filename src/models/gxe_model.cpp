@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "models/gxe_model.h"
 #include <iostream>
 #include <fstream>
@@ -56,6 +57,7 @@ GxEModel::Options GxEModel::Options::fromConfig(const GwasConfig& cfg) {
     opts.min_maf = cfg.min_maf;
     opts.min_hwe = cfg.min_hwe;
     opts.grm_alg = cfg.grm_alg;
+    opts.loco_grm_cache_mib = cfg.loco_grm_cache_mib;
     opts.n_threads = 1;
 #ifdef _OPENMP
     opts.n_threads = omp_get_max_threads();
@@ -418,19 +420,18 @@ void GxEModel::scanGwas() {
     });
 
     // Build split GRM for LOCO
-    GrmBuilder::SplitGrmResult split;
+    detail::BudgetedSplitGrm split;
     double S_global = 1.0;
     Eigen::MatrixXd G_sub;
     if (use_loco) {
-        GrmBuilder split_builder(grm_opts);
         if (is_bgen_) {
             bgen_reader_->reset();
-            split = split_builder.computeSplit(*bgen_reader_, chrom_set);
+            split = detail::budgeted_split_grm(grm_opts, *bgen_reader_, chrom_set, options_.loco_grm_cache_mib);
         } else if (is_pgen_) {
             pgen_reader_->reset();
-            split = split_builder.computeSplit(*pgen_reader_, chrom_set);
+            split = detail::budgeted_split_grm(grm_opts, *pgen_reader_, chrom_set, options_.loco_grm_cache_mib);
         } else {
-            split = split_builder.computeSplit(*plink_reader_, chrom_set);
+            split = detail::budgeted_split_grm(grm_opts, *plink_reader_, chrom_set, options_.loco_grm_cache_mib);
         }
         S_global = (options_.grm_alg == 0) ? (double)split.global_snp_count : split.global_sum_2pq;
         G_sub = split.global;
@@ -706,7 +707,7 @@ void GxEModel::scanGwas() {
             }
 
             // Build G_loco
-            const auto& G_chr_raw = split.per_chrom_raw[ci];
+            const auto& G_chr_raw = split.chromosomeRaw(ci);
             Eigen::MatrixXd G_loco(n, n);
 #pragma omp parallel for collapse(2)
             for (int i = 0; i < n; ++i) {

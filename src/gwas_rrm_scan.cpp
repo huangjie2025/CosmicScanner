@@ -18,6 +18,8 @@
 #include "data_filter.h"
 #include "design.h"
 #include "mvlmm_engine.h"
+#include "numerical_backend_policy.h"
+#include <memory>
 
 namespace cosmic {
 
@@ -1783,19 +1785,35 @@ void GwasScanner::runRrmUnbalancedScan(
         };
         std::vector<RecJointRow> rec_rows;
 
+        // P2.2 owned cache, adapted to this branch's dense-only record null.
+        // True LOCO matrices retain independent fits.
+        const bool reuse_global_null = options.rrm_loco_global_null && !options.no_loco &&
+            !detail::experimentalBackendEnabled("COSMICSCANNER_RRM_PCG_SOLVE") &&
+            detail::experimentalBackendEnabled("COSMICSCANNER_RRM_REUSE_GLOBAL_NULL");
+        struct SharedRecordNull { RrmNullVarianceFit fit; RrmJointScanCache weights; };
+        std::unique_ptr<SharedRecordNull> global_null;
         auto scan_record_with_grm = [&](const Eigen::MatrixXd& G_subject, const std::string& chrom_filter) {
             int rrm_ai_iter = options.rrm_ai_iter;
             if (rrm_ai_iter < 0) rrm_ai_iter = (n_obs_rrm > 1200) ? 0 : 8;
             auto t0 = clock::now();
-            RrmNullVarianceFit null_fit = estimate_rrm_null_variance(
-                G_subject, rrm_obs_to_subject, Phi_obs, y_obs, X_obs,
-                K_coeff_init, sigma2_e_init, rrm_ai_iter, P_coeff_init);
-            Eigen::MatrixXd V = build_rrm_observation_kernel(G_subject, rrm_obs_to_subject, Phi_obs,
-                                                             null_fit.K_coeff, null_fit.P_coeff) +
-                                null_fit.sigma2_e * Eigen::MatrixXd::Identity(n_obs_rrm, n_obs_rrm);
-            RrmNullModelCache cache = build_rrm_null_cache(V, y_obs, X_obs);
-            RrmJointScanCache scan_cache = build_rrm_joint_scan_cache(cache, rrm_obs_to_subject, Phi_obs,
-                                                                      basis_keep.n_keep);
+            const bool share = reuse_global_null && &G_subject == &G_subject_global;
+            RrmNullVarianceFit local_fit;
+            RrmJointScanCache local_weights;
+            if (!share || !global_null) {
+                local_fit = estimate_rrm_null_variance(
+                    G_subject, rrm_obs_to_subject, Phi_obs, y_obs, X_obs,
+                    K_coeff_init, sigma2_e_init, rrm_ai_iter, P_coeff_init);
+                Eigen::MatrixXd V = build_rrm_observation_kernel(G_subject, rrm_obs_to_subject, Phi_obs,
+                                                                 local_fit.K_coeff, local_fit.P_coeff) +
+                                    local_fit.sigma2_e * Eigen::MatrixXd::Identity(n_obs_rrm, n_obs_rrm);
+                RrmNullModelCache cache = build_rrm_null_cache(V, y_obs, X_obs);
+                local_weights = build_rrm_joint_scan_cache(cache, rrm_obs_to_subject, Phi_obs,
+                                                          basis_keep.n_keep);
+                if (share) global_null = std::make_unique<SharedRecordNull>(
+                    SharedRecordNull{std::move(local_fit),std::move(local_weights)});
+            }
+            const auto& null_fit = share ? global_null->fit : local_fit;
+            const auto& scan_cache = share ? global_null->weights : local_weights;
             t_null_sec += std::chrono::duration<double>(clock::now() - t0).count();
 
             std::string scope = chrom_filter.empty() ? "GLOBAL" : ("LOCO_" + chrom_filter);

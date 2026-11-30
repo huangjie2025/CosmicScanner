@@ -12,6 +12,8 @@
 #include <iomanip>
 #include <filesystem>
 #include <cctype>
+#include <cstdlib>
+#include <string_view>
 #include <omp.h>
 #include "pheno_reader.h"
 #include "covar_reader.h"
@@ -28,11 +30,28 @@ static Eigen::MatrixXd mv_emmvgwas_kinship(PlinkReader& plink_reader,
                                            bool is_bgen,
                                            bool is_pgen,
                                            const std::vector<int>& keep_indices,
-                                           const MultivariateModel::Options& options) {
+                                           const MultivariateModel::Options& options,
+                                           const std::string& excluded_chromosome = {}) {
+    // Returned rows and columns use retained order, the same order as Y and X.
     const int n = static_cast<int>(keep_indices.size());
     Eigen::MatrixXd kinship = Eigen::MatrixXd::Zero(n, n);
+    const char* requested = std::getenv("COSMICSCANNER_MV_COMPAT_BLOCKED_KINSHIP");
+    // BED hard calls give integer partial sums. Keep scalar accumulation for dosages.
+    const bool blocked = !is_pgen && !is_bgen && requested &&
+                         std::string_view(requested) == "1" &&
+                         plink_reader.getBimInfo().size() <= 9007199254740992ULL;
+    constexpr Eigen::Index block_capacity = 256;
+    Eigen::MatrixXd markers;
+    if (blocked) markers.resize(n, block_capacity);
+    Eigen::Index pending = 0;
+    const auto flush = [&] {
+        if (pending == 0) return;
+        kinship.selfadjointView<Eigen::Lower>().rankUpdate(markers.leftCols(pending));
+        pending = 0;
+    };
     long long used = 0;
-    auto accumulate = [&](const std::string& id, const auto& dosage) {
+    auto accumulate = [&](const std::string& chrom, const std::string& id, const auto& dosage) {
+        if (!excluded_chromosome.empty() && chrom == excluded_chromosome) return;
         if (!options.extract_set.empty() && !options.extract_set.count(id)) return;
         if (options.exclude_set.count(id)) return;
         double sum = 0.0;
@@ -44,12 +63,20 @@ static Eigen::MatrixXd mv_emmvgwas_kinship(PlinkReader& plink_reader,
         if (observed == 0) return;
         const double frequency = sum / (2.0 * observed);
         if (std::min(frequency, 1.0 - frequency) < options.min_maf) return;
-        Eigen::VectorXd marker(n);
-        for (int i = 0; i < n; ++i) {
-            const double value = dosage[keep_indices[i]];
-            marker[i] = std::isfinite(value) ? value - 1.0 : 0.0;
+        const auto encode = [&](auto&& marker) {
+            for (int i = 0; i < n; ++i) {
+                const double value = dosage[keep_indices[i]];
+                marker[i] = std::isfinite(value) ? value - 1.0 : 0.0;
+            }
+        };
+        if (blocked) {
+            encode(markers.col(pending++));
+            if (pending == block_capacity) flush();
+        } else {
+            Eigen::VectorXd marker(n);
+            encode(marker);
+            kinship.noalias() += marker * marker.transpose();
         }
-        kinship.noalias() += marker * marker.transpose();
         ++used;
     };
 
@@ -58,14 +85,14 @@ static Eigen::MatrixXd mv_emmvgwas_kinship(PlinkReader& plink_reader,
         std::string chrom, id, ref, alt;
         uint32_t pos = 0;
         Eigen::VectorXf dosage;
-        while (pgen_reader.readVariant(chrom, id, pos, ref, alt, dosage)) accumulate(id, dosage);
+        while (pgen_reader.readVariant(chrom, id, pos, ref, alt, dosage)) accumulate(chrom, id, dosage);
         pgen_reader.reset();
     } else if (is_bgen) {
         bgen_reader.reset();
         std::string chrom, id, a1, a2;
         uint32_t pos = 0;
         Eigen::VectorXf dosage;
-        while (bgen_reader.readVariant(chrom, id, pos, a1, a2, dosage)) accumulate(id, dosage);
+        while (bgen_reader.readVariant(chrom, id, pos, a1, a2, dosage)) accumulate(chrom, id, dosage);
         bgen_reader.reset();
     } else {
         const auto& bim = plink_reader.getBimInfo();
@@ -74,12 +101,17 @@ static Eigen::MatrixXd mv_emmvgwas_kinship(PlinkReader& plink_reader,
             const size_t end = std::min(start + block_size, bim.size());
             Eigen::MatrixXd block;
             plink_reader.getSnpBlock(start, end, block);
-            for (size_t j = start; j < end; ++j) accumulate(bim[j].id, block.col(j - start));
+            for (size_t j = start; j < end; ++j) accumulate(bim[j].chrom, bim[j].id, block.col(j - start));
         }
+    }
+    if (blocked) {
+        flush();
+        kinship.triangularView<Eigen::StrictlyUpper>() = kinship.transpose();
     }
     const double mean_diagonal = kinship.diagonal().mean();
     if (used == 0 || !(mean_diagonal > 0.0) || !std::isfinite(mean_diagonal))
-        throw std::runtime_error("EMmvGWAS compatibility kinship has no informative variants");
+        throw std::runtime_error("EMmvGWAS compatibility kinship has no informative variants"
+                                 + (excluded_chromosome.empty() ? "" : " outside chromosome " + excluded_chromosome));
     kinship /= mean_diagonal;
     return kinship;
 }
@@ -830,6 +862,7 @@ void MultivariateModel::loadCovariates() {
 
     keep_.keep_indices.clear();
     keep_.keep_indices.reserve(n_samples_);
+    original_to_retained_.assign(n_samples_, -1);
     for (int i = 0; i < n_samples_; ++i) {
         bool keep = true;
         for (int t = 0; t < Y_.cols(); ++t) {
@@ -847,7 +880,10 @@ void MultivariateModel::loadCovariates() {
             }
         }
         if (keep && options_.use_gemma_gxe && !std::isfinite(env_raw(i))) keep = false;
-        if (keep) keep_.keep_indices.push_back(i);
+        if (keep) {
+            original_to_retained_[i] = static_cast<int>(keep_.keep_indices.size());
+            keep_.keep_indices.push_back(i);
+        }
     }
     keep_.n_keep = keep_.keep_indices.size();
     n_keep_ = keep_.n_keep;
@@ -857,10 +893,12 @@ void MultivariateModel::loadCovariates() {
     Eigen::MatrixXd Y_sub(n_keep_, Y_.cols());
     Eigen::MatrixXd X_sub(n_keep_, X_.cols());
     Eigen::VectorXd env_sub(n_keep_);
-    for (int i = 0; i < n_keep_; ++i) {
-        Y_sub.row(i) = Y_.row(keep_.keep_indices[i]);
-        X_sub.row(i) = X_.row(keep_.keep_indices[i]);
-        if (options_.use_gemma_gxe) env_sub(i) = env_raw(keep_.keep_indices[i]);
+    for (int original = 0; original < n_samples_; ++original) {
+        const int retained = original_to_retained_[original];
+        if (retained < 0) continue;
+        Y_sub.row(retained) = Y_.row(original);
+        X_sub.row(retained) = X_.row(original);
+        if (options_.use_gemma_gxe) env_sub(retained) = env_raw(original);
     }
     Y_ = std::move(Y_sub);
     X_ = std::move(X_sub);
@@ -924,10 +962,6 @@ void MultivariateModel::run() {
     else { global_builder.compute(*plink_reader_); }
 
     Eigen::MatrixXd G_global_norm = global_builder.getGrm();
-    if (options_.use_emmvgwas_lambda) {
-        G_global_norm = mv_emmvgwas_kinship(*plink_reader_, *bgen_reader_, *pgen_reader_, is_bgen_, is_pgen_,
-                                            keep_.keep_indices, options_);
-    }
     double S_global = global_builder.getSum2pq();
     auto chroms_set = global_builder.getObservedChroms();
     const bool use_fixed_emmvgwas_vc = !options_.emmvgwas_G_file.empty();
@@ -955,10 +989,16 @@ void MultivariateModel::run() {
         if (options_.no_loco) std::cout << "LOCO disabled. Using standard mvLMM...\n";
         else std::cout << "Only " << chroms_set.size() << " chromosome(s) found. Using standard mvLMM (no LOCO)...\n";
 
-        Eigen::MatrixXd G_sub(n_keep_, n_keep_);
-        for (int i = 0; i < n_keep_; ++i) {
-            for (int j = 0; j < n_keep_; ++j) {
-                G_sub(i, j) = G_global_norm(keep_.keep_indices[i], keep_.keep_indices[j]);
+        Eigen::MatrixXd G_sub;
+        if (options_.use_emmvgwas_lambda) {
+            G_sub = mv_emmvgwas_kinship(*plink_reader_, *bgen_reader_, *pgen_reader_, is_bgen_, is_pgen_,
+                                        keep_.keep_indices, options_);
+        } else {
+            G_sub.resize(n_keep_, n_keep_);
+            for (int i = 0; i < n_keep_; ++i) {
+                for (int j = 0; j < n_keep_; ++j) {
+                    G_sub(i, j) = G_global_norm(keep_.keep_indices[i], keep_.keep_indices[j]);
+                }
             }
         }
 
@@ -1038,35 +1078,42 @@ void MultivariateModel::run() {
             if (!options_.scan_chrom.empty() && chrom != options_.scan_chrom) continue;
             std::cout << "Processing Chromosome " << chrom << "...\n";
 
-            GrmBuilder::Options chr_opts = grm_opts;
-            chr_opts.chrom_filter = chrom;
-            GrmBuilder chr_builder(chr_opts);
-
-            if (is_bgen_) { bgen_reader_->reset(); chr_builder.compute(*bgen_reader_); }
-            else if (is_pgen_) { pgen_reader_->reset(); chr_builder.compute(*pgen_reader_); }
-            else { chr_builder.compute(*plink_reader_); }
-
-            double S_chr = chr_builder.getSum2pq();
-            const auto& G_chr_norm = chr_builder.getGrm();
-
-            Eigen::MatrixXd G_loco_sub(n_keep_, n_keep_);
-            double S_loco = S_global - S_chr;
-
-            if (S_chr > 0 && S_loco > 1e-6) {
-                double w1 = S_global / S_loco;
-                double w2 = S_chr / S_loco;
-                #pragma omp parallel for collapse(2)
-                for (int i = 0; i < n_keep_; ++i) {
-                    for (int j = 0; j < n_keep_; ++j) {
-                        int gi = keep_.keep_indices[i];
-                        int gj = keep_.keep_indices[j];
-                        G_loco_sub(i, j) = G_global_norm(gi, gj) * w1 - G_chr_norm(gi, gj) * w2;
-                    }
-                }
+            Eigen::MatrixXd G_loco_sub;
+            if (options_.use_emmvgwas_lambda) {
+                // Exclude the chromosome before accumulation and normalize this retained kernel once.
+                G_loco_sub = mv_emmvgwas_kinship(*plink_reader_, *bgen_reader_, *pgen_reader_, is_bgen_, is_pgen_,
+                                                 keep_.keep_indices, options_, chrom);
             } else {
-                for (int i = 0; i < n_keep_; ++i) {
-                    for (int j = 0; j < n_keep_; ++j) {
-                        G_loco_sub(i, j) = G_global_norm(keep_.keep_indices[i], keep_.keep_indices[j]);
+                GrmBuilder::Options chr_opts = grm_opts;
+                chr_opts.chrom_filter = chrom;
+                GrmBuilder chr_builder(chr_opts);
+
+                if (is_bgen_) { bgen_reader_->reset(); chr_builder.compute(*bgen_reader_); }
+                else if (is_pgen_) { pgen_reader_->reset(); chr_builder.compute(*pgen_reader_); }
+                else { chr_builder.compute(*plink_reader_); }
+
+                double S_chr = chr_builder.getSum2pq();
+                const auto& G_chr_norm = chr_builder.getGrm();
+
+                G_loco_sub.resize(n_keep_, n_keep_);
+                double S_loco = S_global - S_chr;
+
+                if (S_chr > 0 && S_loco > 1e-6) {
+                    double w1 = S_global / S_loco;
+                    double w2 = S_chr / S_loco;
+                    #pragma omp parallel for collapse(2)
+                    for (int i = 0; i < n_keep_; ++i) {
+                        for (int j = 0; j < n_keep_; ++j) {
+                            int gi = keep_.keep_indices[i];
+                            int gj = keep_.keep_indices[j];
+                            G_loco_sub(i, j) = G_global_norm(gi, gj) * w1 - G_chr_norm(gi, gj) * w2;
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < n_keep_; ++i) {
+                        for (int j = 0; j < n_keep_; ++j) {
+                            G_loco_sub(i, j) = G_global_norm(keep_.keep_indices[i], keep_.keep_indices[j]);
+                        }
                     }
                 }
             }

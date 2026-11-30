@@ -1,8 +1,13 @@
 #include "eigen_vce_ad.h"
 #include "vce.h"
+#include "ad_spectral_backend.h"
+#include "ad_dominance_spectral.h"
+#include <new>
 #include <iostream>
 #include <stdexcept>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <algorithm>
 #include <vector>
@@ -134,10 +139,91 @@ static double goldenSearch1D(
     int m, int n_covars,
     double& out_s2a, double& out_s2d, double& out_s2e) {
 
-    auto evalAt = [&](double log_eta) -> double {
-        double ea = optimize_a ? std::pow(10.0, log_eta) : std::pow(10.0, log_eta_other);
-        double ed = optimize_a ? std::pow(10.0, log_eta_other) : std::pow(10.0, log_eta);
-        return profileLogL(D_A, K_D_rot, Uty, ea, ed, m, n_covars, out_s2a, out_s2d, out_s2e);
+    const double fixed_eta = std::pow(10.0, log_eta_other);
+    const auto evalOriginal = [&](double log_eta) {
+        const double eta = std::pow(10.0, log_eta);
+        return profileLogL(D_A, K_D_rot, Uty, optimize_a ? eta : fixed_eta,
+                           optimize_a ? fixed_eta : eta, m, n_covars, out_s2a, out_s2d, out_s2e);
+    };
+
+    // Only the residual coordinate shifts the covariance by a multiple of I.
+    // This workspace is local to one coordinate search with a fixed eta_d.
+    const char* shift_setting = std::getenv("COSMICSCANNER_AD_SPECTRAL_SHIFT");
+    const bool try_shift = optimize_a && detail::fast_dominance_prepare() && shift_setting && std::strcmp(shift_setting, "1") == 0;
+    constexpr double roundoff = 16.0 * std::numeric_limits<double>::epsilon();
+    Eigen::VectorXd lambda, z;
+    double base_error = 0.0;
+    bool have_spectrum = false;
+    if (try_shift) {
+        Eigen::MatrixXd base = fixed_eta * K_D_rot;
+        base.diagonal() += D_A;
+        base_error = roundoff * m * base.cwiseAbs().rowwise().sum().maxCoeff();
+        if (std::isfinite(base_error)) {
+            Eigen::MatrixXd W;
+            try {
+                detail::dominance_eigen(base, lambda, W);
+                z = W.transpose() * Uty;
+                have_spectrum = lambda.allFinite() && z.allFinite();
+            } catch (const std::runtime_error&) {
+                // The original route can still factor a better-conditioned shifted matrix.
+            }
+        }
+    }
+
+    std::optional<detail::DominanceSpectralProfile> dominance_profile;
+#ifdef COSMIC_LAPACKE_DSYEVD
+    const char* dominance_setting = std::getenv("COSMICSCANNER_AD_DOMINANCE_SPECTRAL_SHIFT");
+    if (!optimize_a && dominance_setting && std::strcmp(dominance_setting, "1") == 0 &&
+        detail::fast_dominance_prepare()) {
+        try {
+            dominance_profile = detail::DominanceSpectralProfile::prepare(D_A, K_D_rot, Uty, fixed_eta);
+        } catch (const std::runtime_error&) {
+            // A direct factorization of the original covariance may still succeed.
+        } catch (const std::bad_alloc&) {
+            // The direct driver does not need the reconstruction workspace.
+        }
+    }
+#endif
+
+    struct Trial {
+        double log_likelihood;
+        double comparison_margin;
+    };
+    const double n_eff = static_cast<double>(m);
+    Eigen::VectorXd shifted, reciprocal;
+    const auto evalAt = [&](double log_eta) -> Trial {
+        if (have_spectrum) {
+            const double eta_e = std::pow(10.0, log_eta);
+            shifted = lambda.array() + eta_e;
+            const double smallest = shifted.minCoeff();
+            const double error = base_error + roundoff * std::abs(eta_e);
+            // Keep the original clipping behavior and avoid sensitive shifted reciprocals.
+            if (smallest > 1e-20 + 32.0 * error && error / smallest <= 1e-8) {
+                reciprocal = shifted.cwiseInverse();
+                const double quad = (z.array().square() * reciprocal.array()).sum();
+                const double scale = quad / n_eff;
+                const double log_det = shifted.array().cwiseMax(1e-300).log().sum();
+                const double logL = -0.5 * (log_det + n_eff * std::log(scale) + n_eff);
+                if (std::isfinite(logL)) {
+                    out_s2a = scale;
+                    out_s2d = scale * fixed_eta;
+                    out_s2e = scale * eta_e;
+                    const double margin = n_eff * error / smallest + 2.0 * roundoff * (1.0 + std::abs(logL));
+                    return {logL, margin};
+                }
+            }
+        }
+        if (dominance_profile) {
+            const double eta_d = std::pow(10.0, log_eta);
+            if (const auto trial = dominance_profile->evaluate(eta_d)) {
+                const double scale = trial->quad / n_eff;
+                out_s2a = scale;
+                out_s2d = scale * eta_d;
+                out_s2e = scale * fixed_eta;
+                return {trial->likelihood, trial->margin};
+            }
+        }
+        return {evalOriginal(log_eta), 0.0};
     };
 
     double lo = -5.0, hi = 5.0;
@@ -145,11 +231,16 @@ static double goldenSearch1D(
 
     double c = hi - (hi - lo) / gr;
     double d = lo + (hi - lo) / gr;
-    double fc = evalAt(c);
-    double fd = evalAt(d);
+    Trial fc = evalAt(c);
+    Trial fd = evalAt(d);
 
     while (std::abs(c - d) > 1e-4) {
-        if (fc > fd) {
+        const double margin = fc.comparison_margin + fd.comparison_margin;
+        if (margin > 0.0 && !(std::abs(fc.log_likelihood - fd.log_likelihood) > margin)) {
+            if (fc.comparison_margin > 0.0) fc = {evalOriginal(c), 0.0};
+            if (fd.comparison_margin > 0.0) fd = {evalOriginal(d), 0.0};
+        }
+        if (fc.log_likelihood > fd.log_likelihood) {
             hi = d; d = c; fd = fc;
             c = hi - (hi - lo) / gr;
             fc = evalAt(c);

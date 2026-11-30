@@ -214,6 +214,7 @@ UnivariateModel::Options UnivariateModel::Options::fromConfig(const GwasConfig& 
     #endif
     opts.no_loco = cfg.no_loco;
     opts.grm_alg = cfg.grm_alg;
+    opts.loco_grm_cache_mib = cfg.loco_grm_cache_mib;
     opts.lmm_null_solver = parse_lmm_null_solver(cfg.lmm_null_solver);
     opts.reml_maxit = cfg.reml_maxit;
     opts.reml_tol = cfg.reml_tol;
@@ -496,6 +497,7 @@ void UnivariateModel::run() {
     #endif
     opts.no_loco = options_.no_loco;
     opts.grm_alg = options_.grm_alg;
+    opts.loco_grm_cache_mib = options_.loco_grm_cache_mib;
     opts.lmm_null_solver = options_.lmm_null_solver;
     opts.reml_maxit = options_.reml_maxit;
     opts.reml_tol = options_.reml_tol;

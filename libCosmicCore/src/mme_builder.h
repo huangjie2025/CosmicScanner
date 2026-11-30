@@ -31,6 +31,13 @@ public:
                   const std::vector<RandomComponent>& components,
                   bool build_matrix = true);
 
+    // Optional run-local compressed-index lookup; legacy callers retain linear lookup.
+    MMELHSBuilder(const std::vector<GenRecord>& recs,
+                  const FixedDesignG& fd,
+                  const std::vector<RandomComponent>& components,
+                  bool build_matrix,
+                  bool compressed_index_lookup);
+
     // Legacy Constructor
     MMELHSBuilder(const std::vector<GenRecord>& recs,
                   const FixedDesignG& fd,
@@ -90,7 +97,7 @@ private:
     int p = 0;
     int q_total = 0;
 
-    void initialize(const std::vector<GenRecord>& recs, const FixedDesignG& fd);
+    void initialize(const std::vector<GenRecord>& recs, const FixedDesignG& fd, bool compressed_index_lookup = false);
 };
 
 }

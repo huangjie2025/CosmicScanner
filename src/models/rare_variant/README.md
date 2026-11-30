@@ -152,7 +152,7 @@ units; no whole-project build is needed:
 
 ```sh
 g++ -std=c++17 -O2 -Wall -Wextra -pedantic -I src \
-  -isystem /disk228/huangjie/software/miniconda3/include/eigen3 \
+  -isystem "$EIGEN3_INCLUDE_DIR" \
   tests/test_rare_variant_extensions.cpp \
   src/models/rare_variant/rare_variant_extensions.cpp src/rare_variant_test.cpp \
   -o /tmp/opencode/test_rare_variant_extensions

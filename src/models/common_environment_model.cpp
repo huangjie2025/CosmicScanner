@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "models/common_environment_model.h"
 #include <iostream>
 #include <fstream>
@@ -61,6 +62,7 @@ CommonEnvironmentModel::Options CommonEnvironmentModel::Options::fromConfig(cons
     opts.min_maf = cfg.min_maf;
     opts.min_hwe = cfg.min_hwe;
     opts.grm_alg = cfg.grm_alg;
+    opts.loco_grm_cache_mib = cfg.loco_grm_cache_mib;
     opts.n_threads = 1;
 #ifdef _OPENMP
     opts.n_threads = omp_get_max_threads();
@@ -819,11 +821,10 @@ void CommonEnvironmentModel::run() {
 #ifdef _OPENMP
         grm_opts.thread_num = omp_get_max_threads();
 #endif
-        GrmBuilder split_builder(grm_opts);
-        GrmBuilder::SplitGrmResult split;
-        if (is_bgen_) { bgen_reader_->reset(); split = split_builder.computeSplit(*bgen_reader_, chroms_set); }
-        else if (is_pgen_) { pgen_reader_->reset(); split = split_builder.computeSplit(*pgen_reader_, chroms_set); }
-        else { split = split_builder.computeSplit(*plink_reader_, chroms_set); }
+        detail::BudgetedSplitGrm split;
+        if (is_bgen_) { bgen_reader_->reset(); split = detail::budgeted_split_grm(grm_opts, *bgen_reader_, chroms_set, options_.loco_grm_cache_mib); }
+        else if (is_pgen_) { pgen_reader_->reset(); split = detail::budgeted_split_grm(grm_opts, *pgen_reader_, chroms_set, options_.loco_grm_cache_mib); }
+        else { split = detail::budgeted_split_grm(grm_opts, *plink_reader_, chroms_set, options_.loco_grm_cache_mib); }
 
         double S_global = (options_.grm_alg == 0) ? (double)split.global_snp_count
                                                   : split.global_sum_2pq;
@@ -835,7 +836,7 @@ void CommonEnvironmentModel::run() {
                 ? (double)split.per_chrom_snp_count[ci]
                 : split.per_chrom_sum_2pq[ci];
             double S_loco = S_global - S_chr;
-            Eigen::MatrixXd G_chr = subsetByRank(split.per_chrom_raw[ci], subject_rank);
+            Eigen::MatrixXd G_chr = subsetByRank(split.chromosomeRaw(ci), subject_rank);
             if (S_chr > 0.0 && S_loco > 1e-6) {
                 Eigen::MatrixXd G_loco = G_used * (S_global / S_loco) - G_chr / S_loco;
                 G_loco = 0.5 * (G_loco + G_loco.transpose()).eval();

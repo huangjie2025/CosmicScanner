@@ -92,6 +92,12 @@ inline void printCliHelp(const std::string& topic, const std::string& program) {
             "  lm                  Linear regression\n"
             "  multivariate        Multivariate LMM; --mpheno-list is required\n"
             "  repeatability       Repeated records; see help repeatability\n"
+            "  repeatability-ssgwas   BED + full pedigree + named longitudinal phenotype.\n"
+            "                      --input-trait NAME [--record-qcovars A,B --record-ccovars C]\n"
+            "                      [--time-covariate NAME --record-weight NAME]\n"
+            "                      --repeatability-ss-vc fixed|full-g|loco [--chr LIST]\n"
+            "                      [--repeatability-ss-scan-cov loco|full-h] (default loco)\n"
+            "                      [--snp-block-size N] --out PREFIX; estimated VC is experimental.\n"
             "  ssgwas              Method 1 H-subset LMM (experimental)\n"
             "  rrm, animal, maternal, common-env, threshold, count, ordinal, gxe\n"
             "                      Experimental, model-specific contracts\n"
@@ -183,6 +189,7 @@ inline void applyCliModel(GwasConfig& cfg, const std::string& model, const CliIn
             else if (model == "rrm") cfg.rrm_model = true;
             else if (model == "animal") cfg.animal_model = true;
             else if (model == "maternal") cfg.maternal_model = true;
+            else if (model == "repeatability-ssgwas") cfg.repeatability_ssgwas = true;
             else if (model == "ssgwas") cfg.single_step_model = true;
             else if (model == "common-env") cfg.common_env_model = true;
             else if (model == "threshold") cfg.threshold_model = true;
@@ -206,7 +213,7 @@ inline void applyCliModel(GwasConfig& cfg, const std::string& model, const CliIn
     if ((invocation.pedigree_alias || invocation.ped_genotype_alias) &&
         std::count(invocation.args.begin(), invocation.args.end(), "--ped") > 1)
         throw std::runtime_error("Specify the pedigree/PED input only once.");
-    const bool uses_pedigree = cfg.single_step_model || cfg.animal_model || cfg.make_agh;
+    const bool uses_pedigree = cfg.repeatability_ssgwas || cfg.single_step_model || cfg.animal_model || cfg.make_agh;
     if (invocation.pedigree_alias && !uses_pedigree)
         throw std::runtime_error("--pedigree requires an animal, ssGWAS, or AGH model.");
     if (invocation.ped_genotype_alias && uses_pedigree)

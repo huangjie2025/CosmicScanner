@@ -43,11 +43,18 @@ MMELHSBuilder::MMELHSBuilder(const std::vector<GenRecord>& recs,
     }
 }
 
+// The four-argument interface preserves all existing callers.
+MMELHSBuilder::MMELHSBuilder(const std::vector<GenRecord>& recs,
+                           const FixedDesignG& fd,
+                           const std::vector<RandomComponent>& comps,
+                           bool build_matrix)
+    : MMELHSBuilder(recs, fd, comps, build_matrix, false) {}
+
 // New Constructor
 MMELHSBuilder::MMELHSBuilder(const std::vector<GenRecord>& recs,
                              const FixedDesignG& fd,
                              const std::vector<RandomComponent>& comps,
-                             bool build_matrix)
+                             bool build_matrix, bool compressed_index_lookup)
     : components(comps) 
 {
     p = fd.p;
@@ -65,11 +72,11 @@ MMELHSBuilder::MMELHSBuilder(const std::vector<GenRecord>& recs,
     }
     
     if (build_matrix) {
-        initialize(recs, fd);
+        initialize(recs, fd, compressed_index_lookup);
     }
 }
 
-void MMELHSBuilder::initialize(const std::vector<GenRecord>& recs, const FixedDesignG& fd) {
+void MMELHSBuilder::initialize(const std::vector<GenRecord>& recs, const FixedDesignG& fd, bool compressed_index_lookup) {
     int n_records = (int)recs.size();
     
     // 1. Calculate dimensions (already done in constructor, but doing again is fine)
@@ -210,10 +217,36 @@ void MMELHSBuilder::initialize(const std::vector<GenRecord>& recs, const FixedDe
     lhs.makeCompressed();
     
     // Save base values
-    lhs_base_values.assign(lhs.valuePtr(), lhs.valuePtr() + lhs.nonZeros());
+    lhs_base_values.clear();
+    if (lhs.nonZeros() > 0) {
+        lhs_base_values.assign(lhs.valuePtr(), lhs.valuePtr() + lhs.nonZeros());
+    }
     
     // Build update map
     lhs_update_map.clear();
+    // setFromTriplets coalesces coordinates and sorts inner indices. Verify that
+    // invariant once before using lower_bound; fall back without changing values.
+    bool ordered_lookup = compressed_index_lookup && lhs.isCompressed() && lhs.nonZeros() > 0;
+    if (ordered_lookup) {
+        for (int col = 0; col < lhs.outerSize(); ++col) {
+            if (!std::is_sorted(lhs.innerIndexPtr() + lhs.outerIndexPtr()[col],
+                                lhs.innerIndexPtr() + lhs.outerIndexPtr()[col + 1])) {
+                ordered_lookup = false;
+                break;
+            }
+        }
+    }
+    const auto locate = [&](int row, int begin, int end) {
+        if (begin == end) return -1;
+        const auto* indices = lhs.innerIndexPtr();
+        if (ordered_lookup) {
+            const auto* found = std::lower_bound(indices + begin, indices + end, row);
+            return found != indices + end && *found == row ? int(found - indices) : -1;
+        }
+        for (int idx = begin; idx < end; ++idx) if (indices[idx] == row) return idx;
+        return -1;
+    };
+
     
     for (size_t k = 0; k < components.size(); ++k) {
         for (size_t j = k; j < components.size(); ++j) {
@@ -228,12 +261,8 @@ void MMELHSBuilder::initialize(const std::vector<GenRecord>& recs, const FixedDe
                     
                     int start = lhs.outerIndexPtr()[lhs_col];
                     int end = lhs.outerIndexPtr()[lhs_col+1];
-                    for (int idx = start; idx < end; ++idx) {
-                        if (lhs.innerIndexPtr()[idx] == lhs_row) {
-                            lhs_update_map.push_back({idx, v, (int)k, (int)j});
-                            break;
-                        }
-                    }
+                    const int position = locate(lhs_row, start, end);
+                    if (position >= 0) lhs_update_map.push_back({position, v, (int)k, (int)j});
                     
                     // Update for symmetric block (j, k) if k != j
                     if (k != j) {
@@ -241,12 +270,9 @@ void MMELHSBuilder::initialize(const std::vector<GenRecord>& recs, const FixedDe
                         lhs_col = offset_k + c;
                         start = lhs.outerIndexPtr()[lhs_col];
                         end = lhs.outerIndexPtr()[lhs_col+1];
-                        for (int idx = start; idx < end; ++idx) {
-                            if (lhs.innerIndexPtr()[idx] == lhs_row) {
-                                lhs_update_map.push_back({idx, v, (int)j, (int)k});
-                                break;
-                            }
-                        }
+                        const int symmetric_position = locate(lhs_row, start, end);
+                        if (symmetric_position >= 0)
+                            lhs_update_map.push_back({symmetric_position, v, (int)j, (int)k});
                     }
                 });
             }
@@ -268,7 +294,7 @@ const Eigen::SparseMatrix<double>& MMELHSBuilder::build_lhs(const std::vector<do
     }
     
     // Restore base
-    if (lhs.nonZeros() == lhs_base_values.size()) {
+    if (lhs.nonZeros() > 0 && lhs.nonZeros() == lhs_base_values.size()) {
         std::copy(lhs_base_values.begin(), lhs_base_values.end(), lhs.valuePtr());
     }
     
@@ -301,7 +327,7 @@ const Eigen::SparseMatrix<double>& MMELHSBuilder::build_lhs(const Eigen::MatrixX
     }
     
     // Restore base
-    if (lhs.nonZeros() == lhs_base_values.size()) {
+    if (lhs.nonZeros() > 0 && lhs.nonZeros() == lhs_base_values.size()) {
         std::copy(lhs_base_values.begin(), lhs_base_values.end(), lhs.valuePtr());
     }
     

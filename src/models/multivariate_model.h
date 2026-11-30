@@ -101,7 +101,9 @@ private:
     Eigen::MatrixXd Y_;
     Eigen::MatrixXd X_;
     Eigen::VectorXd env_;
+    // Genotype and aligned phenotype indices are original; keep_ maps retained to original.
     DataFilter::KeepInfo keep_;
+    std::vector<int> original_to_retained_;  // -1 denotes a filtered individual.
     int n_keep_ = 0;
     std::vector<char> refine_mask_;
     const Eigen::MatrixXd* refit_grm_override_ = nullptr;

@@ -864,6 +864,17 @@ void MvLmmEngine::scan(PlinkReader& reader,
         // 1. Read Block (Raw Doubles)
         Eigen::MatrixXd S_block_raw;
         reader.getSnpBlock(start_idx, end_idx, S_block_raw);
+        if (S_block_raw.rows() != n_original) {
+            // Match the retained coordinate system of the null model before centering and rotation.
+            Eigen::MatrixXd retained(n_original, S_block_raw.cols());
+            #pragma omp parallel for
+            for (long long j = 0; j < static_cast<long long>(S_block_raw.cols()); ++j) {
+                for (int i = 0; i < n_original; ++i) {
+                    retained(i, j) = S_block_raw(keep_indices[i], j);
+                }
+            }
+            S_block_raw = std::move(retained);
+        }
 
         // 2. Impute and Center
         std::vector<double> means(current_block_size);

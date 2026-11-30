@@ -34,6 +34,8 @@ struct GwasConfig {
     double ssgwas_apy_core_variance = 0.99;    // automatic core-size target: C98=0.98, C99=0.99 (when core_size = -1)
     std::string ssgwas_apy_core_eigensolver = "auto";  // "auto" | "exact" | "lanczos"
     std::string rare_method;
+    std::string backsolve_dosage_csv;
+    std::string backsolve_dosage_sha256;
     std::string bfile_prefix;
     std::string bgen_file;
     std::string sample_file;
@@ -136,6 +138,11 @@ struct GwasConfig {
     std::string multivariate_emmvgwas_G_file;
     std::string multivariate_emmvgwas_R_file;
     bool repeatability_model = false;
+    bool repeatability_ssgwas = false;
+    std::string repeatability_ss_vc = "fixed";
+    std::string repeatability_ss_scan_cov = "loco";
+    std::string repeatability_ss_time, repeatability_ss_weight;
+    int repeatability_ss_block_size = 64;
     bool rrm_model = false;
     bool maternal_model = false;
     bool common_env_model = false;
@@ -245,6 +252,7 @@ struct GwasConfig {
     bool repeatability_refit_validation = false;
     int repeatability_refit_limit = 0;
     int grm_alg = 1;
+    double loco_grm_cache_mib = 0.0; // Zero preserves the default in-memory split.
     double min_maf = 0.01;
     double min_hwe = 0.0;
     double bgen_dom_max_missing = 0.05;

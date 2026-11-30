@@ -64,6 +64,13 @@ SnpUncertaintyScanResult initializeResult(int m, const std::string& mode, int bl
 
 void finishMarker(int j, double variance, double variance_scale,
                   SnpUncertaintyScanResult& out, const Eigen::VectorXd& effects) {
+    if (!std::isfinite(variance) || !std::isfinite(variance_scale) || !std::isfinite(effects(j))) {
+        ++out.failures;
+        out.status[j] = "NUMERICAL_FAILURE";
+        out.variance[j] = out.se[j] = out.z[j] = out.p[j] = out.log10p[j] =
+            std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
     const double tolerance = 1e-10 * std::max(1.0, std::fabs(variance_scale));
     if (variance < 0.0) {
         if (variance >= -tolerance) {
@@ -82,6 +89,13 @@ void finishMarker(int j, double variance, double variance_scale,
     out.variance[j] = variance;
     const double se = std::sqrt(variance);
     const double effect = effects(j);
+    if (se <= 1e-15 * std::max(1.0, std::fabs(effect))) {
+        ++out.zero_se;
+        out.status[j] = "ZERO_SE";
+        out.se[j] = out.z[j] = out.p[j] = out.log10p[j] =
+            std::numeric_limits<double>::quiet_NaN();
+        return;
+    }
     const double z = effect / se;
     double p = std::erfc(std::fabs(z) / std::sqrt(2.0));
     if (!(p > 0.0)) p = 0.0;
@@ -89,10 +103,7 @@ void finishMarker(int j, double variance, double variance_scale,
     out.z[j] = z;
     out.p[j] = p;
     out.log10p[j] = p > 0.0 ? -std::log10(p) : 320.0;
-    if (se <= 1e-15 * std::max(1.0, std::fabs(effect))) {
-        ++out.zero_se;
-        out.status[j] = "ZERO_SE";
-    } else if (out.status[j] == "NA") {
+    if (out.status[j] == "NA") {
         out.status[j] = "OK";
     }
 }

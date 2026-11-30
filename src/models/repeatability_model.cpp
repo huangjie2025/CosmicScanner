@@ -1,3 +1,4 @@
+#include "repeatability_vce_refinement.h"
 #include "repeatability_model.h"
 #include "repeatability_helpers.h"
 #include "vce.h"
@@ -27,6 +28,9 @@
 #include "vce.h"
 #include "eigen_vce.h"
 #include "lmm_engine.h"
+#include "numerical_backend_policy.h"
+#include <array>
+#include <map>
 
 #if defined(__APPLE__)
 #include <dlfcn.h>
@@ -1039,9 +1043,33 @@ void RepeatabilityModel::runVCE() {
             return logL;
         };
 
+        // Only the existing exact-determinant route uses this opt-in cache.
+        // Its GRM, weights, aligned data and numerical policy are fixed for
+        // these starts. Cache the final value, not a factor for another state.
+        const bool cache_logL = q <= 6000 &&
+            detail::experimentalBackendEnabled("COSMICSCANNER_REPEATABILITY_REML_CACHE");
+        std::map<std::array<double, 3>, double> evaluated_logL;
+        auto evaluate_subject_logL = [&](double vg, double vpe, double ve) {
+            if (!cache_logL || !std::isfinite(vg) || !std::isfinite(vpe) || !std::isfinite(ve)) {
+                return fast_subject_logL(vg, vpe, ve);
+            }
+
+            const std::array<double, 3> key{vg, vpe, ve};
+            const auto found = evaluated_logL.find(key);
+            if (found != evaluated_logL.end()) return found->second;
+
+            const double value = fast_subject_logL(vg, vpe, ve);
+            // Preserve error handling and limit retained memory for unusually
+            // large iteration limits. Existing entries remain usable.
+            if (std::isfinite(value) && evaluated_logL.size() < 4096) {
+                evaluated_logL.emplace(key, value);
+            }
+            return value;
+        };
+
         auto optimize_vce = [&](double vg0, double vpe0, double ve0) -> std::pair<int, double> {
             double lv[3] = {std::log(std::max(vg0, 1e-8)), std::log(std::max(vpe0, 1e-8)), std::log(std::max(ve0, 1e-8))};
-            double current = fast_subject_logL(std::exp(lv[0]), std::exp(lv[1]), std::exp(lv[2]));
+            double current = evaluate_subject_logL(std::exp(lv[0]), std::exp(lv[1]), std::exp(lv[2]));
             if (!std::isfinite(current)) return {-1, -std::numeric_limits<double>::infinity()};
 
             double step = 0.3;
@@ -1052,7 +1080,7 @@ void RepeatabilityModel::runVCE() {
                     for (double dir : {-1.0, 1.0}) {
                         double cand[3] = {lv[0], lv[1], lv[2]};
                         cand[d] += dir * step;
-                        double logL = fast_subject_logL(std::exp(cand[0]), std::exp(cand[1]), std::exp(cand[2]));
+                        double logL = evaluate_subject_logL(std::exp(cand[0]), std::exp(cand[1]), std::exp(cand[2]));
                         if (std::isfinite(logL) && logL > current + 1e-8) {
                             lv[0] = cand[0]; lv[1] = cand[1]; lv[2] = cand[2];
                             current = logL;
@@ -1113,46 +1141,12 @@ void RepeatabilityModel::runVCE() {
         subject_vce_best_status = best_status;
     }
 
-    auto exact_repeatability_logL = [&](double vg, double vpe, double ve) -> double {
-        if (!(vg >= 0.0) || !(vpe >= 0.0) || !(ve > 0.0)) return -std::numeric_limits<double>::infinity();
-        const int n = n_recs_kept_;
-        const int p = Xd_vce.cols();
-        if (!V_exact_buf) V_exact_buf = std::make_unique<Eigen::MatrixXd>(n, n);
-        Eigen::MatrixXd& V_exact = *V_exact_buf;
-        for (int i = 0; i < n; ++i) {
-            int si = obs_to_sample_[i];
-            for (int j = 0; j <= i; ++j) {
-                int sj = obs_to_sample_[j];
-                double value = vg * G_subject_(si, sj);
-                if (si == sj) value += vpe;
-                if (i == j) {
-                    double wi = (record_weights_.size() == n) ? record_weights_[i] : 1.0;
-                    value += ve / wi;
-                }
-                V_exact(i, j) = value;
-                V_exact(j, i) = value;
-            }
-        }
-
-        Eigen::LDLT<Eigen::MatrixXd> v_solver;
-        if (!factorize_with_jitter(V_exact, v_solver)) return -std::numeric_limits<double>::infinity();
-        Eigen::VectorXd Dv = v_solver.vectorD();
-        if ((Dv.array() <= 0.0).any()) return -std::numeric_limits<double>::infinity();
-        double log_det_v = Dv.array().log().sum();
-
-        Eigen::MatrixXd VinvX = v_solver.solve(Xd_vce);
-        Eigen::VectorXd Vinvy = v_solver.solve(y_obs_);
-        Eigen::MatrixXd XtVinvX = Xd_vce.transpose() * VinvX;
-        Eigen::LDLT<Eigen::MatrixXd> x_solver;
-        if (!factorize_with_jitter(XtVinvX, x_solver)) return -std::numeric_limits<double>::infinity();
-        Eigen::VectorXd Dx = x_solver.vectorD();
-        if ((Dx.array() <= 0.0).any()) return -std::numeric_limits<double>::infinity();
-        double log_det_xt = Dx.array().log().sum();
-        Eigen::VectorXd beta = x_solver.solve(Xd_vce.transpose() * Vinvy);
-        Eigen::VectorXd Py = Vinvy - VinvX * beta;
-        double yPy = y_obs_.dot(Py);
-        double logL = -0.5 * (log_det_v + log_det_xt + yPy + (n - p) * std::log(2.0 * M_PI));
-        return std::isfinite(logL) ? logL : -std::numeric_limits<double>::infinity();
+    auto exact_repeatability_logL = [&](double vg, double vpe, double ve) {
+        if (!V_exact_buf) V_exact_buf = std::make_unique<Eigen::MatrixXd>();
+        return repeatabilityFullRecordLogLikelihood(
+            G_subject_, obs_to_sample_, obs_to_sample_, Xd_vce, y_obs_, record_weights_,
+            vg, vpe, ve, *V_exact_buf,
+            [](auto& matrix, auto& solver) { return factorize_with_jitter(matrix, solver); });
     };
 
     auto subject_repeatability_logL = [&](double vg, double vpe, double ve) -> double {
@@ -1273,62 +1267,14 @@ void RepeatabilityModel::runVCE() {
             (n_recs_kept_ > full_record_refine_max_records ||
              keep_subject_indices.size() > (size_t)full_record_refine_max_subjects)) return false;
 
-        const double min_var = std::max(total_var_obs * 1e-10, 1e-10);
-        const double base_logL = exact_repeatability_logL(vg, vpe, ve);
-        if (!std::isfinite(base_logL)) return false;
-        struct StartPoint { double vg, vpe, ve; };
-        std::vector<StartPoint> starts = {
-            {std::max(vg, min_var), std::max(vpe, min_var), std::max(ve, min_var)},
-            {std::max(1.0, min_var), std::max(1.0, min_var), std::max(8.0, min_var)},
-            {std::max(0.5, min_var), std::max(0.5, min_var), std::max(10.0, min_var)},
-            {std::max(2.0, min_var), std::max(2.0, min_var), std::max(6.0, min_var)},
-            {std::max(0.1, min_var), std::max(3.0, min_var), std::max(8.0, min_var)},
-            {std::max(total_var_obs * 0.10, min_var), std::max(total_var_obs * 0.10, min_var), std::max(total_var_obs * 0.80, min_var)},
-            {std::max(total_var_obs * 0.05, min_var), std::max(total_var_obs * 0.20, min_var), std::max(total_var_obs * 0.75, min_var)},
-            {std::max(total_var_obs * 0.20, min_var), std::max(total_var_obs * 0.05, min_var), std::max(total_var_obs * 0.75, min_var)},
-            {std::max(total_var_obs * 0.15, min_var), std::max(total_var_obs * 0.25, min_var), std::max(total_var_obs * 0.60, min_var)},
-        };
-
-        double global_best = base_logL;
-        double best_lv[3] = {std::log(std::max(vg, min_var)), std::log(std::max(vpe, min_var)), std::log(std::max(ve, min_var))};
-        for (const auto& start : starts) {
-            double lv[3] = {std::log(start.vg), std::log(start.vpe), std::log(start.ve)};
-            double current = exact_repeatability_logL(std::exp(lv[0]), std::exp(lv[1]), std::exp(lv[2]));
-            if (!std::isfinite(current)) continue;
-
-            double step = 1.0;
-            int max_iter = std::max(1, options_.reml_maxit);
-            for (int iter = 0; iter < max_iter && step > 5e-5; ++iter) {
-                bool improved = false;
-                for (int d = 0; d < 3; ++d) {
-                    for (double dir : {-1.0, 1.0}) {
-                        double cand[3] = {lv[0], lv[1], lv[2]};
-                        cand[d] += dir * step;
-                        double cvg = std::max(std::exp(cand[0]), min_var);
-                        double cvpe = std::max(std::exp(cand[1]), min_var);
-                        double cve = std::max(std::exp(cand[2]), min_var);
-                        double logL = exact_repeatability_logL(cvg, cvpe, cve);
-                        if (std::isfinite(logL) && logL > current + 1e-8) {
-                            lv[0] = std::log(cvg); lv[1] = std::log(cvpe); lv[2] = std::log(cve);
-                            current = logL;
-                            improved = true;
-                        }
-                    }
-                }
-                if (!improved) step *= 0.5;
-            }
-
-            if (current > global_best) {
-                global_best = current;
-                best_lv[0] = lv[0]; best_lv[1] = lv[1]; best_lv[2] = lv[2];
-            }
-        }
-
-        if (!std::isfinite(global_best) || global_best <= base_logL + 1e-7) return false;
-        vg = std::exp(best_lv[0]);
-        vpe = std::exp(best_lv[1]);
-        ve = std::exp(best_lv[2]);
-        best_logL = global_best;
+        const auto fit = refineRepeatabilityFullRecordVce(
+            vg, vpe, ve, total_var_obs, options_.reml_maxit, exact_repeatability_logL);
+        if (!std::isfinite(fit.log_likelihood) ||
+            fit.log_likelihood <= exact_repeatability_logL(vg, vpe, ve) + 1e-7) return false;
+        vg = fit.vg;
+        vpe = fit.vpe;
+        ve = fit.ve;
+        best_logL = fit.log_likelihood;
         return true;
     };
 

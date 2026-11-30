@@ -47,6 +47,29 @@ if(LAPACK_FOUND)
     target_link_libraries(CosmicCommon PUBLIC ${LAPACK_LIBRARIES})
     target_compile_definitions(CosmicCommon PUBLIC EIGEN_USE_LAPACKE)
     message(STATUS "LAPACK found: ${LAPACK_LIBRARIES}")
+    # Probe existing libraries, never require a new dependency.
+    find_path(COSMIC_LAPACKE_INCLUDE_DIR lapacke.h)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND COSMIC_LAPACKE_INCLUDE_DIR)
+        include(CheckCXXSourceCompiles)
+        set(CMAKE_REQUIRED_INCLUDES "${COSMIC_LAPACKE_INCLUDE_DIR}")
+        set(CMAKE_REQUIRED_LIBRARIES ${LAPACK_LIBRARIES} ${BLAS_LIBRARIES})
+        check_cxx_source_compiles("
+            #include <complex>
+            #define lapack_complex_double std::complex<double>
+            #define lapack_complex_float std::complex<float>
+            #include <lapacke.h>
+            int main(){double a[1]={1},w[1];
+                return LAPACKE_dsyevd(LAPACK_COL_MAJOR,'V','L',1,a,1,w);}
+        " COSMIC_HAVE_LAPACKE_DSYEVD)
+        unset(CMAKE_REQUIRED_INCLUDES)
+        unset(CMAKE_REQUIRED_LIBRARIES)
+        if(COSMIC_HAVE_LAPACKE_DSYEVD)
+            target_include_directories(CosmicCommon PUBLIC ${COSMIC_LAPACKE_INCLUDE_DIR})
+            target_compile_definitions(CosmicCommon PUBLIC COSMIC_LAPACKE_DSYEVD
+                "lapack_complex_double=std::complex<double>"
+                "lapack_complex_float=std::complex<float>")
+        endif()
+    endif()
 endif()
 
 find_package(OpenMP)

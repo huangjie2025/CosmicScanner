@@ -18,6 +18,7 @@ public:
         double min_maf = 0.01;
         double min_hwe = 0.0;
         int grm_alg = 1;
+        double loco_grm_cache_mib = 0.0; // Zero preserves the default in-memory split.
         int n_threads = 1;
         bool no_loco = false;
         bool fast_lmm = false;

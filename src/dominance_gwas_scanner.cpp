@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "gwas_scanner.h"
 
 #include <algorithm>
@@ -139,10 +140,10 @@ void GwasScanner::runDominanceLocoScan(const Eigen::VectorXd& y,
               << (is_bgen ? ", BGEN posterior means"
                            : (is_pgen ? ", PGEN hardcalls" : "")) << ")...\n";
     GrmBuilder builder(grm_opts);
-    GrmBuilder::SplitGrmResult split = is_bgen
-        ? builder.computeSplit(bgen_reader, label_set, keep.keep_indices)
-        : (is_pgen ? builder.computeSplit(pgen_reader, label_set)
-                   : builder.computeSplit(plink_reader, label_set));
+    detail::BudgetedSplitGrm split = is_bgen
+        ? detail::budgeted_split_grm(grm_opts, bgen_reader, label_set, options.loco_grm_cache_mib, keep.keep_indices)
+        : (is_pgen ? detail::budgeted_split_grm(grm_opts, pgen_reader, label_set, options.loco_grm_cache_mib)
+                   : detail::budgeted_split_grm(grm_opts, plink_reader, label_set, options.loco_grm_cache_mib));
     if (split.global_sum_2pq <= 0.0 || split.global_snp_count == 0) {
         throw std::runtime_error("dominance GRM constructed no valid SNPs");
     }
@@ -298,8 +299,8 @@ void GwasScanner::runDominanceLocoScan(const Eigen::VectorXd& y,
                 throw std::runtime_error("dominance LOCO GRM has no valid SNPs outside chromosome " + chrom);
             }
             Eigen::MatrixXd raw_sub = is_bgen
-                ? split.per_chrom_raw[c]
-                : DataFilter::subsetSquare(split.per_chrom_raw[c], keep);
+                ? split.chromosomeRaw(c)
+                : DataFilter::subsetSquare(split.chromosomeRaw(c), keep);
             Eigen::MatrixXd K_D_loco =
                 K_D_global * (S_D_global / S_D_loco) - raw_sub / S_D_loco;
             run_null_and_scan(K_D_loco, chrom);

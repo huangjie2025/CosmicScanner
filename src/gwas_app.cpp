@@ -24,6 +24,7 @@
 #include "models/univariate_model.h"
 #include "models/maternal_model.h"
 #include "models/single_step_model.h"
+#include "dosage_source.h"
 #include "models/animal_model.h"
 #include "models/common_environment_model.h"
 #include "models/threshold_model.h"
@@ -767,8 +768,22 @@ int GwasApp::run() {
         VcfReader vcf_reader;
         std::unique_ptr<SequentialGenotypeMatrix> generic_reader;
 DataLoader::GenotypeMeta meta;
+        std::shared_ptr<const DosageSource> backsolve_dosage_source;
             const bool ped_is_pedigree = (cfg.single_step_model || cfg.animal_model || cfg.make_agh);
-            if (!cfg.hmp_file.empty() || !cfg.geno_matrix_file.empty() || !cfg.npy_file.empty() || (!ped_is_pedigree && !cfg.ped_file.empty())) {
+            if (!cfg.backsolve_dosage_csv.empty()) {
+                backsolve_dosage_source = std::make_shared<CsvDosageSource>(
+                    cfg.backsolve_dosage_csv, cfg.backsolve_dosage_sha256);
+                const auto& metadata = backsolve_dosage_source->metadata();
+                meta.n_samples = static_cast<int>(metadata.sample_ids.size());
+                meta.n_snps = static_cast<int>(metadata.variant_ids.size());
+                for (const auto& id : metadata.sample_ids) {
+                    const auto split = id.find(':');
+                    meta.fids.push_back(split == std::string::npos ? id : id.substr(0, split));
+                    meta.iids.push_back(split == std::string::npos ? id : id.substr(split + 1));
+                }
+                std::cout << "Native FP64 supplied-QC dosage CSV: " << meta.n_samples
+                          << " samples, " << meta.n_snps << " variants; SHA256 verified.\n";
+            } else if (!cfg.hmp_file.empty() || !cfg.geno_matrix_file.empty() || !cfg.npy_file.empty() || (!ped_is_pedigree && !cfg.ped_file.empty())) {
             if (!cfg.hmp_file.empty()) {
                 auto reader = std::make_unique<HapMapReader>();
                 reader->open(cfg.hmp_file);
@@ -1048,7 +1063,13 @@ DataLoader::GenotypeMeta meta;
 
             auto solver_plan = make_solver_plan(cfg, n_samples, meta.n_snps);
             log_solver_planner_diagnostics(solver_plan);
-            if (!is_standard_lmm_contract_path(cfg)) {
+            if (backsolve_dosage_source) {
+                std::cout << "Native DosageSource metadata (legacy AnalysisDataset shadow not used)\n"
+                          << "Genotype format      : NATIVE_FP64_DOSAGE_CSV\n"
+                          << "Genotype samples     : " << backsolve_dosage_source->metadata().sample_ids.size() << "\n"
+                          << "Markers              : " << backsolve_dosage_source->metadata().variant_ids.size() << "\n"
+                          << "Dense genotype RAM   : NO (private block-readable FP64 spool)\n";
+            } else if (!is_standard_lmm_contract_path(cfg)) {
                 log_analysis_dataset_shadow(cfg, fids, iids, plink_reader, bgen_reader, pgen_reader, vcf_reader, is_bgen, is_pgen, is_vcf);
             }
 
@@ -1082,7 +1103,7 @@ DataLoader::GenotypeMeta meta;
             } else if (cfg.single_step_model) {
                 std::cout << "--- Single-Step GWAS (ssGWAS) Model ---\n";
                 SingleStepModel model(SingleStepModel::Options::fromConfig(cfg));
-                model.prepare(fids, iids, n_samples, plink_reader, bgen_reader, pgen_reader, vcf_reader, is_bgen, is_pgen, is_vcf);
+                model.prepare(fids, iids, n_samples, plink_reader, bgen_reader, pgen_reader, vcf_reader, is_bgen, is_pgen, is_vcf, backsolve_dosage_source);
                 model.run();
 
             } else if (cfg.animal_model) {

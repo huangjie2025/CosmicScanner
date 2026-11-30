@@ -1,98 +1,66 @@
 # CosmicScanner
 
-[![Build and regress](https://github.com/huangjie2025/CosmicScanner/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/huangjie2025/CosmicScanner/actions/workflows/ci.yml)
+CosmicScanner is a C++17 command-line toolkit for mixed-model genome-wide association analysis.
 
-CosmicScanner is a command-line toolkit for mixed-model genome-wide association analysis of continuous traits, correlated traits, and repeated measurements.
+**Candidate under qualification: v2.0.0-rc2.** This is not a stable release. RC1 remains available as an archived pre-release; its binaries are not relabeled as RC2.
 
-**Current candidate: v2.0.0-rc1.** This is a release candidate for evaluation, not a stable release. Support depends on the model, input format, and analysis settings. Longitudinal random regression remains experimental.
+[Official website](https://unique-trifle-156783.netlify.app/) · [HPC scope and independent switches](docs/HPC_RC2_SCOPE.md) · [Supported modes](docs/SUPPORTED_MODES.md) · [Changelog](CHANGELOG.md)
 
-**[Download V2.0 RC1 for Windows, Linux and macOS](https://github.com/huangjie2025/CosmicScanner/releases/tag/v2.0.0-rc1)** · [Supported configurations](docs/SUPPORTED_MODES.md) · [Automatic builds and verification](docs/CONTINUOUS_INTEGRATION.md)
+## Models and boundaries
 
-## Model support
+| Model | Scope |
+|---|---|
+| Single-trait Gaussian LM/LMM | Documented additive Global/LOCO configurations |
+| a+d+A+D | Separate marker additive/dominance effects and additive/dominance polygenic kernels; opt-in exact spectral coordinate reuse with original fallback |
+| Multi-trait mvLMM | BED within documented scope; scalar/blocked CFW-compatible kinship share retained-sample correctness fixes |
+| Repeatability | Exact record-level Woodbury calculations; optional identical-parameter REML cache |
+| Random regression | Experimental longitudinal models; optional shared global null only for record-level global-null commands, never true LOCO |
+| Single-step Backsolve | Existing model, tuning/blending and solver retained; optional compressed sorted-column MME index lookup |
+| Native fractional dosage | Opt-in FP64 CSV Global fixed-variance LDLT Backsolve; CSV + A22 blending is rejected |
+| G×E and other existing methods | Existing model-specific support boundaries remain in force |
 
-| Phenotype structure | Model | Current scope |
-|---|---|---|
-| One continuous measurement per individual | Single-trait LMM | Supported within scope for documented standard additive LM/LMM/LOCO configurations. |
-| Several correlated continuous traits per individual | Multi-trait LMM | Supported within scope with BED input. PGEN/BGEN are experimental; the `exact` scan tier requires no-LOCO. |
-| Repeated measurements of the same trait | Repeatability LMM | Supported within scope with BED input and record-level `approx`/`semi` scans. Fast, STCG and full-refit extensions are experimental. |
-| A genetic trajectory over time | Longitudinal RRM | Experimental. Record-level and two-stage coefficient methods are separate analyses with limited validation. |
+An available command does not establish statistical calibration for every format or study design. Native fractional dosage is not a general PGEN/BGEN support expansion. No full 6473-animal PIC qualification is claimed.
 
-Input-format support is model-specific. An available command or a successful run does not establish statistical calibration for every study design. Read the model-specific manual sections before analyzing your own data.
+## Build from source
 
-## Download and verify
+RC2 uses source-first distribution. No new precompiled binary is offered without platform-specific qualification. Release source includes libCosmicCore without a private submodule dependency.
 
-Choose a package from the [v2.0.0-rc1 pre-release](https://github.com/huangjie2025/CosmicScanner/releases/tag/v2.0.0-rc1). Each contains the executable and required bundled runtimes, complete Chinese and English manuals, bilingual CLI guides, and the same synthetic examples.
+Requirements: CMake >=3.15, C++17 compiler, Eigen, OpenMP, zlib and zstd; optional BLAS/LAPACK. The Linux full-spectrum DSYEVD helper is enabled only after a LAPACKE capability check. No dependency upgrade is required.
 
-| Platform | Package and checksum | Requirement |
-|---|---|---|
-| Windows x86_64 | [CosmicScanner-v2.0.0-rc1-windows-x86_64.zip](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-windows-x86_64.zip) · [SHA-256](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-windows-x86_64.zip.sha256) | Windows 10 1903+ recommended |
-| Linux x86_64 | [CosmicScanner-v2.0.0-rc1-linux-x86_64.tar.gz](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-linux-x86_64.tar.gz) · [SHA-256](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-linux-x86_64.tar.gz.sha256) | glibc 2.34 or later |
-| macOS Apple Silicon · arm64 | [CosmicScanner-v2.0.0-rc1-macos-arm64.tar.gz](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-macos-arm64.tar.gz) · [SHA-256](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-macos-arm64.tar.gz.sha256) | macOS 15 or later |
-| macOS Intel · x86_64 | [CosmicScanner-v2.0.0-rc1-macos-x86_64.tar.gz](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-macos-x86_64.tar.gz) · [SHA-256](https://github.com/huangjie2025/CosmicScanner/releases/download/v2.0.0-rc1/CosmicScanner-v2.0.0-rc1-macos-x86_64.tar.gz.sha256) | macOS 15 or later |
+~~~bash
+git clone https://github.com/huangjie2025/CosmicScanner.git
+cd CosmicScanner
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCOSMICSCANNER_BUILD_TESTS=OFF
+cmake --build build --parallel 4
+./build/cosmicscanner --version
+~~~
 
-Keep the entire extracted directory. Analysis does not require Python, Conda, Homebrew, or a compiler; Python 3 is used only for the optional package self-test. macOS packages are ad-hoc signed and are not Apple Developer ID signed or notarized.
+The new HPC qualification environment is Linux x86_64 GCC 11.4/OpenBLAS pthread. macOS native qualification is incomplete. Existing Windows/macOS packages belong to RC1 and do not establish RC2 qualification.
 
-Download the matching `.sha256` file and compare its hash before extraction. For example, on Linux:
+## Explicit optimization switches
 
-```bash
-sha256sum -c CosmicScanner-v2.0.0-rc1-linux-x86_64.tar.gz.sha256
-```
+All new HPC switches default OFF. Only string 1 enables them. See [the scope matrix](docs/HPC_RC2_SCOPE.md) for six independent controls and fallback behavior.
 
-Use `shasum -a 256 -c` on macOS, or `Get-FileHash -Algorithm SHA256` in Windows PowerShell.
+~~~bash
+COSMICSCANNER_AD_SPECTRAL_SHIFT=1 COSMICSCANNER_AD_DOMINANCE_SPECTRAL_SHIFT=0 ./build/cosmicscanner --bfile data --pheno trait.txt --gwas --gwas-model additive_dominance --no-loco --threads 4 --out ad
+~~~
 
-## Quick start
+The second AD coordinate may add preparation cost when protection rejects every fast candidate. There is no automatic sample-size threshold. Neither numerical protection nor convergence standards are relaxed.
 
-From the extracted package directory on Linux or macOS:
+## Documentation and reproducibility
 
-```bash
-./bin/cosmicscanner --version
-mkdir -p demo_results
-./bin/cosmicscanner gwas --model lmm \
-  --bfile examples/dataset/synth \
-  --pheno examples/dataset/quantitative.pheno \
-  --mpheno 1 --threads 1 --out demo_results/lmm
-```
+[English manual](docs/USER_MANUAL_EN.md) · [Chinese manual](docs/USER_MANUAL_CN.md) · [English CLI guide](docs/CLI_GUIDE_EN.md) · [Chinese CLI guide](docs/CLI_GUIDE_CN.md)
 
-In Windows PowerShell:
+Use --help-all for the executable's options. Preserve the exact version, source/ELF checksum, command, settings and diagnostics with each analysis. Historical benchmark evidence is labeled by its original version and scope; it is not a current RC2 measurement.
 
-```powershell
-New-Item -ItemType Directory -Force -Path demo_results | Out-Null
-.\bin\cosmicscanner.exe gwas --model lmm --bfile examples/dataset/synth --pheno examples/dataset/quantitative.pheno --mpheno 1 --threads 1 --out demo_results/lmm
-```
+## Archives and citation
 
-The bundled fixture contains **60 individuals and 180 variants**. The association table `demo_results/lmm.assoc.txt` should contain a header and 180 variant rows. Read `BETA_A`, `SE_A`, and `P_A` by column name and inspect the model diagnostics and run manifest. This small synthetic workflow demonstrates execution; it is not scientific or performance validation.
+[RC1 pre-release and platform packages](https://github.com/huangjie2025/CosmicScanner/releases/tag/v2.0.0-rc1) retain their own provenance and SHA256. RC2 source qualification does not retroactively rebuild those binaries.
 
-## Manuals
-
-Read the [complete English manual](docs/USER_MANUAL_EN.md), [Chinese manual](docs/USER_MANUAL_CN.md), [English CLI guide](docs/CLI_GUIDE_EN.md), or [Chinese CLI guide](docs/CLI_GUIDE_CN.md) directly in this repository. Word editions are in [docs/](docs/).
-
-Inside each extracted package:
-
-- `docs/USER_MANUAL_EN.md`: complete English manual.
-- `docs/USER_MANUAL_CN.md`: complete Chinese manual.
-- `docs/USER_MANUAL_EN_QUICK.md`: concise English quick start.
-- `docs/CLI_GUIDE_EN.md` and `docs/CLI_GUIDE_CN.md`: command-line guides.
-- `docs/INSTALL.md`: platform installation instructions.
-- `docs/CosmicScanner_v2.0.0_User_Manual_EN.docx` and `docs/CosmicScanner_v2.0.0_User_Manual_CN.docx`: complete Word manuals.
-
-Use `--help-all` for the executable's command reference. Trait indices start after FID and IID.
-
-## Versions and reproducibility
-
-The distribution version is **2.0.0-rc1**, while the unchanged executable reports **2.0.0**. Retain the archive checksum and `PACKAGE_ID.json` with each analysis.
-
-The candidate manifest records reference revision [`e80062ae31942dc518b8a13110c509470bfe7421`](https://github.com/huangjie2025/CosmicScanner/commit/e80062ae31942dc518b8a13110c509470bfe7421). The 2026-10-19 packaging update standardizes names, documentation, examples and metadata without changing executables or runtime libraries. The package identity records this candidate reference separately from platform build provenance. Original platform metadata are retained under `provenance/`; this packaging update did not independently rebuild every platform binary. The macOS packages record a successful original workflow whose head is `86dce9681ba31e22de72c2b771f1d38e1b5d2a31`; the reference revision adds only documentation and packaging changes.
-
-The default branch includes the RC1 source and updated distribution documentation. The `v2.0.0-rc1` tag includes that candidate source with the updated distribution documentation. Its C++ source and build configuration are unchanged from the candidate reference revision above; the tag also preserves the manuals, examples and release records for this publication. Prebuilt distributions retain their separately recorded packaging and platform-build identities. The [historical v1.1.3 tag](https://github.com/huangjie2025/CosmicScanner/tree/v1.1.3) and its examples belong to a different software snapshot and must not be used as RC1 source or evidence.
-
-Archived manuscript comparisons are historical results, not validation of RC1. The manuscript is in preparation; no published paper, preprint or DOI is claimed here. Report the software version, package checksum, command and analysis settings in your methods.
-
-## Release records
-
-See the [release notes](docs/releases/v2.0.0-rc1.md), [distribution manifest](docs/releases/v2.0.0-rc1.json), and [changelog](CHANGELOG.md).
+Cite the software repository, version and checksum using [CITATION.cff](CITATION.cff). No new manuscript DOI is claimed.
 
 ## Support and license
 
-Use the [public issue tracker](https://github.com/huangjie2025/CosmicScanner/issues) or contact [huangjie2025@zju.edu.cn](mailto:huangjie2025@zju.edu.cn). Include the package version, command, relevant log and a small synthetic reproducer.
+Report issues using the [public tracker](https://github.com/huangjie2025/CosmicScanner/issues) with a small synthetic reproducer. CosmicScanner uses the [MIT license](LICENSE); third-party licenses remain unchanged. No GCTAg GPL source is imported.
 
-CosmicScanner is distributed under the [MIT license](LICENSE). Bundled third-party libraries retain their own licenses in the package.
+The source-only archive uses the tested build profile with CTest disabled. The full validation tree and its fixture manifest support the separate CTest-enabled build. For that build, use COSMICSCANNER_BUILD_TESTS=ON and run CTest from the build directory.

@@ -21,6 +21,7 @@
 #include "cross_genomic_operator.h"
 #include "a22_inverse_operator.h"
 #include "design.h"
+#include "dosage_source.h"
 
 namespace cosmic {
 struct SnpUncertaintyScanResult;
@@ -34,6 +35,7 @@ public:
         double min_maf = 0.01;
         double min_hwe = 0.0;
         int grm_alg = 1;
+        double loco_grm_cache_mib = 0.0; // Zero preserves the default in-memory split.
         int n_threads = 1;
         bool no_loco = false;
         bool fast_lmm = false;
@@ -106,12 +108,16 @@ public:
                  BgenReader& bgen_reader,
                  PgenReader& pgen_reader,
                  VcfReader& vcf_reader,
-                 bool is_bgen, bool is_pgen, bool is_vcf);
+                 bool is_bgen, bool is_pgen, bool is_vcf,
+                 std::shared_ptr<const DosageSource> dosage_source = {});
 
     void run();
 
 private:
     Options options_;
+    std::shared_ptr<const DosageSource> dosage_source_;
+    DosageStatistics dosage_statistics_;
+    std::vector<PlinkBimInfo> dosage_bim_;
     int n_samples_ = 0;
     std::vector<std::string> fids_, iids_;
     bool is_bgen_ = false, is_pgen_ = false, is_vcf_ = false;
@@ -187,6 +193,8 @@ private:
     void acceptExactScanResult(SnpUncertaintyScanResult&& result);
     void writeExactScanAudit(std::ostream& out) const;
     void buildApyCoreSelection();           // Phase C2: core/noncore partition (file or seeded random)
+    void writeExactPevFile() const;
+    void writeFixedEffectsFile() const;
     void writeEbvFile() const;
     void writeSnpFile() const;
     void writePvalueFile() const;
@@ -231,6 +239,9 @@ private:
     std::unique_ptr<CrossGenomicOperator> gcn_cross_tuned_;
     long long gcn_regen_after_construct_ = 0;   // E3-D2D no-regen diagnostic
     std::vector<int> pheno_ped_rows_;   // pedigree rows with a phenotype (Method 2)
+    std::vector<std::pair<std::string, std::string>> pheno_keys_;
+    std::vector<std::string> fixed_names_;
+    std::vector<std::pair<std::string, std::string>> fixed_references_;
     std::vector<double> pheno_y_;       // phenotypes aligned to pheno_ped_rows_
     std::vector<int> snp_keep_indices_; // SNP indices (into bim/zt outputs) kept for reporting
     Eigen::VectorXd beta_hat_;    // fixed effects (p x 1)

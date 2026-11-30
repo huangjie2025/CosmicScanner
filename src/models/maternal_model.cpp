@@ -1,3 +1,4 @@
+#include "budgeted_split_grm.h"
 #include "models/maternal_model.h"
 #include <iostream>
 #include <fstream>
@@ -23,6 +24,7 @@ MaternalModel::Options MaternalModel::Options::fromConfig(const GwasConfig& cfg)
     opts.min_maf = cfg.min_maf;
     opts.min_hwe = cfg.min_hwe;
     opts.grm_alg = cfg.grm_alg;
+    opts.loco_grm_cache_mib = cfg.loco_grm_cache_mib;
     opts.n_threads = 1;
 #ifdef _OPENMP
     opts.n_threads = omp_get_max_threads();
@@ -521,20 +523,19 @@ void MaternalModel::runLocoScan(
     grm_opts.algorithm = options_.grm_alg;
 
     Eigen::MatrixXd G_sub;
-    GrmBuilder::SplitGrmResult split;
+    detail::BudgetedSplitGrm split;
     double S_global = 1.0;
     bool has_split = false;
 
     if (use_loco) {
-        GrmBuilder split_builder(grm_opts);
         if (is_bgen_) {
             bgen_reader_->reset();
-            split = split_builder.computeSplit(*bgen_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *bgen_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         } else if (is_pgen_) {
             pgen_reader_->reset();
-            split = split_builder.computeSplit(*pgen_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *pgen_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         } else {
-            split = split_builder.computeSplit(*plink_reader_, chrom_labels_set);
+            split = detail::budgeted_split_grm(grm_opts, *plink_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         }
         S_global = (options_.grm_alg == 0) ? (double)split.global_snp_count : split.global_sum_2pq;
         G_sub = DataFilter::subsetSquare(split.global, keep_);
@@ -610,7 +611,7 @@ void MaternalModel::runLocoScan(
             double S_loco = S_global - S_chr;
 
             if (S_chr > 0.0 && S_loco > 1e-6) {
-                Eigen::MatrixXd G_chr_sub = DataFilter::subsetSquare(split.per_chrom_raw[ci], keep_);
+                Eigen::MatrixXd G_chr_sub = DataFilter::subsetSquare(split.chromosomeRaw(ci), keep_);
                 Eigen::MatrixXd G_loco(n_animal, n_animal);
 #pragma omp parallel for collapse(2)
                 for (int i = 0; i < n_animal; ++i) {
@@ -854,11 +855,10 @@ void MaternalModel::scanMaternalSnp() {
     grm_opts.algorithm = options_.grm_alg;
 
     Eigen::MatrixXd G_sub_all;
-    GrmBuilder::SplitGrmResult split;
+    detail::BudgetedSplitGrm split;
     double S_global = 1.0;
     if (use_loco) {
-        GrmBuilder split_builder(grm_opts);
-        split = split_builder.computeSplit(*plink_reader_, chrom_labels_set);
+        split = detail::budgeted_split_grm(grm_opts, *plink_reader_, chrom_labels_set, options_.loco_grm_cache_mib);
         S_global = (options_.grm_alg == 0) ? (double)split.global_snp_count : split.global_sum_2pq;
         G_sub_all = split.global;   // subject-indexed full GRM (no keep subset)
     } else {
@@ -1013,7 +1013,7 @@ void MaternalModel::scanMaternalSnp() {
             double S_loco = S_global - S_chr;
             std::cout << "  Maternal " << (join ? "joint" : "maternal") << " LOCO chr " << chrom << "...\n";
             if (S_chr > 0.0 && S_loco > 1e-6) {
-                Eigen::MatrixXd G_chr_sub = split.per_chrom_raw[ci];   // subject-indexed full
+                Eigen::MatrixXd G_chr_sub = split.chromosomeRaw(ci);   // subject-indexed full
                 Eigen::MatrixXd G_loco(n_samples, n_samples);
 #pragma omp parallel for collapse(2)
                 for (int i = 0; i < n_samples; ++i) {
